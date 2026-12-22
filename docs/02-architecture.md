@@ -240,6 +240,7 @@ enum Effect {
     ArmTimer { id: TimerId, kind: TimerKind },
     CancelTimer { id: TimerId },
     Reply { to: ClientId, request: RequestId, resp: ClientResp },
+    Halt,  // disk failed: drop outstanding I/O, restart with Recover (ADR-0003)
 }
 
 enum TimerKind { Election, Heartbeat }
@@ -308,7 +309,18 @@ struct PersistCookie {
 }
 ```
 
-Node state includes `in_flight: BTreeMap<IoId, PersistCookie>` and `durable: PersistCookie`. After `IoComplete(Ok)` of a `Fsync`, `durable` becomes that cookie. The checker compares outgoing vote/ack messages against `durable`, not against volatile state.
+Node state includes `in_flight: BTreeMap<IoId, InFlight>` and `durable: PersistCookie`. Each `InFlight` carries the cookie and the log generation at submit. After `IoComplete(Ok)` of an `Fsync`, `durable` advances to that cookie. Two rules decide what the completion still proves:
+
+- If the log was cut since submit (`log_gen` differs), the log part of the cookie is void.
+- An `AppendEntries` ack is sent only if the log generation and the term are both unchanged. The leader resends, so a dropped ack costs one heartbeat.
+
+`Node::truncate_log` is the only way to cut the log outside recovery. It lowers `durable`, bumps `log_gen`, and drops clients waiting on a cut entry.
+
+The checker does **not** trust `durable`. It replays the durable bytes of the simulated disk and compares those with the outgoing vote or ack ([ADR-0004](adr/0004-disk-truth-oracle.md)).
+
+### Disk errors stop the node
+
+Any `IoComplete(Err)` makes `step` answer every waiting client `Io` (outcome unknown), emit `Effect::Halt`, and ignore everything except `Event::Recover`. The disk itself also stops: after its first error every later operation fails and changes nothing until the node restarts ([ADR-0003](adr/0003-fail-stop-disk.md)).
 
 ### Why not synchronous `Disk::write() -> Result`
 
@@ -421,7 +433,8 @@ All seed-driven, all recorded on the trace:
 | Delay I/O completions | on | Required for interleaving |
 | Crash | on | |
 | Torn suffix past `durable_len` | on | in-flight append prefix; CRC truncates |
-| Fail fsync with Err | on | caller must not send vote/ack |
+| Fail fsync with Err | on | the disk stops, the node halts and restarts |
+| Fail append with Err | on | same |
 | Fail fsync with Ok but do not advance durable_len | **off** | lying firmware; needs PAR |
 | Bitrot inside a durable record | off | needs replica repair |
 | Misdirected write | off | PAR |
@@ -465,7 +478,8 @@ After each event, inspect all nodes' in-memory logs and roles:
 
 **Engineering invariants** (catch bugs earlier):
 
-- Persist-before-send / persist-before-ack (`durable` cookie vs outgoing vote/grant/AE-success)
+- Persist-before-send / persist-before-ack (durable **bytes** vs outgoing vote/grant/AE-success, including the term and the exact entries)
+- A leader commits an index only when a majority of disks hold that exact log prefix (`CommitNotDurable`)
 - `commitIndex` never decreases
 - A leader only counts replicas to commit entries with `entry.term == currentTerm`
 - A leader does not advance its own `matchIndex[self]` for an entry until the corresponding `Fsync` has `IoComplete(Ok)`
@@ -476,7 +490,9 @@ Simulated clients record `{op, invoke (time, seq), complete (time, seq), result}
 
 Happens-before is `(time, seq)`, not timestamp alone. At end (and on failure), check linearizability against a sequential map spec (Porcupine algorithm; small version for a register/map — state space is the map).
 
-Failed/unknown ops (timeout after possible apply) stay in the history as incomplete. An unmatched `Reply` is a recorder error, not a silent drop.
+A retry with the same `(client, request)` is another attempt at the same operation. The operation fails only if every attempt definitely failed (`NotLeader`, `Invalid`).
+
+Failed/unknown ops (timeout after possible apply, `Io`) stay in the history as incomplete. An unmatched `Reply` is a recorder error, not a silent drop.
 
 **Do not** implement linearizability by comparing all KV maps every tick — partitions make them legally diverge on uncommitted data.
 
@@ -485,6 +501,8 @@ Failed/unknown ops (timeout after possible apply) stay in the history as incompl
 If a majority remains fully connected for `T_ns = 10 * max_election_timeout` with no further crashes or partitions, a leader exists and a client write commits.
 
 If that premise is false (window not elapsed, or no connected majority), the implication is vacuously true — do not fail. **Never enable this in a run that injects permanent partitions.**
+
+**Quiet period (swarm).** Every swarm run ends with `quiet_ns = 10 * max_election_timeout` in which all faults stop, partitions heal, and dead nodes restart. Then every key the run touched is read through the log. An unanswered read is a `Liveness` failure. Its value also feeds linearizability, so a lost acknowledged write shows up here. Delays are capped at 1 ms in this period, so repeated split votes cannot look like a liveness bug.
 
 ---
 
@@ -502,7 +520,11 @@ seed → PRNG → swarm config → run → check → (on fail) trace + minimize
 
 **Trace hash:** SHA-256 of the concatenation of little-endian encoded `TraceRecord`s. No wall clock, hostname, path, or `std::hash::Hasher` (toolchain-unstable). Same seed + same commit ⇒ same digest on Windows and Linux.
 
-**Buggify** (legal weirdness): extra delay on an otherwise-fast fsync; reject an RPC that could have been accepted; election timeout at the extreme of the legal range. Correctness must not depend on "fsync is always faster than the election timer."
+**Clients.** 75% of requests go to the leader of the moment, the rest to a random node. 25% are sent again later with the same request id.
+
+**Minimizer delays.** Candidates run with default delays first, because that result replays from its atoms alone. If nothing shrinks, they run with the recorded delays.
+
+**Buggify** (legal weirdness): extra delay on an otherwise-fast fsync; reject an RPC that could have been accepted (on a minority of nodes only); election timeout at the extreme of the legal range. Correctness must not depend on "fsync is always faster than the election timer."
 
 **Fault rates:** keep a mode that is *mostly healthy*. A 90% drop rate only explores "no leader." Swarm should mix calm and brutal runs (FDB).
 

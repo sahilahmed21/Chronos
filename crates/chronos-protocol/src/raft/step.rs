@@ -6,7 +6,7 @@ use crate::effect::Effect;
 use crate::event::{Event, IoError, Message};
 use crate::raft::election;
 use crate::raft::replication;
-use crate::raft::state::{IoKind, Node, PersistCookie, TIMER_ELECTION, TIMER_HEARTBEAT};
+use crate::raft::state::{IoKind, Mutant, Node, PersistCookie, TIMER_ELECTION, TIMER_HEARTBEAT};
 use crate::types::Index;
 use crate::wal::record::{scan, WalRecord};
 
@@ -24,6 +24,9 @@ impl Node {
 /// Dispatches the event to the appropriate subsystem (timers, replication, election, recovery).
 /// Returns a list of effects (I/O, messages, replies) that the environment must execute.
 pub fn step(node: &mut Node, event: Event) -> Vec<Effect> {
+    if node.halted && !matches!(event, Event::Recover { .. }) {
+        return Vec::new();
+    }
     match event {
         Event::TimerFired { timer } if timer == TIMER_ELECTION => {
             election::on_election_timeout(node)
@@ -100,7 +103,7 @@ fn recover(node: &mut Node, durable: Vec<u8>) -> Vec<Effect> {
 ///
 /// Matches the I/O completion to its pending operation. If the I/O corresponds to an older
 /// incarnation (i.e. before a crash), it is ignored. Otherwise, it triggers the appropriate
-/// success or error handling logic (e.g., sending queued messages after an `fsync`).
+/// success handling (e.g., sending queued messages after an `fsync`). Any error halts the node.
 fn io_complete(
     node: &mut Node,
     id: crate::types::IoId,
@@ -109,28 +112,25 @@ fn io_complete(
     if id.incarnation != node.incarnation {
         return Vec::new();
     }
-    let Some(job) = node.in_flight.remove(&id) else {
+    let Some(mut job) = node.in_flight.remove(&id) else {
         return Vec::new();
     };
-    match (job.kind, result) {
-        (IoKind::AppendMeta { .. }, Ok(())) => Vec::new(),
-        (IoKind::AppendMeta { fsync_id }, Err(_)) => {
-            node.drop_paired_fsync(fsync_id);
-            Vec::new()
-        }
-        (IoKind::AppendLog { .. }, Ok(())) => Vec::new(),
-        (IoKind::AppendLog { from, fsync_id }, Err(_)) => {
-            node.drop_paired_fsync(fsync_id);
-            replication::on_append_log_err(node, from)
-        }
-        (IoKind::VoteFsync { work }, Ok(())) => {
+    let log_current = job.log_gen == node.log_gen;
+    if !log_current {
+        // The bytes are on disk, but they describe entries that were cut since.
+        job.cookie.last_index = Index(0);
+    }
+    if result.is_err() && !node.is_mutant(Mutant::IgnoreIoError) {
+        return node.halt();
+    }
+    match job.kind {
+        IoKind::Append => Vec::new(),
+        IoKind::VoteFsync { work } => {
             node.note_durable_meta(job.cookie);
             election::on_vote_fsync_ok(node, work, job.cookie.term)
         }
-        (IoKind::VoteFsync { .. }, Err(_)) => Vec::new(),
-        (IoKind::LogFsync { ack }, Ok(())) => replication::on_log_fsync_ok(node, job.cookie, ack),
-        (IoKind::LogFsync { .. }, Err(_)) => {
-            replication::on_log_fsync_err(node, job.cookie.last_index)
+        IoKind::LogFsync { ack } => {
+            replication::on_log_fsync_ok(node, job.cookie, ack, log_current)
         }
     }
 }
@@ -295,19 +295,56 @@ mod tests {
         assert_eq!(replies, vec![ClientResp::Err(ClientError::NotLeader)]);
     }
 
+    /// The put's bytes may or may not be on disk, and a later fsync cannot tell. So no later
+    /// request may build on it: the node stops until it has recovered.
     #[test]
-    fn fsync_err_then_covering_get_sees_put() {
+    fn fsync_err_answers_io_then_ignores_everything_until_recover() {
         let mut node = solo_leader();
-        let put_replies = drive(&mut node, put(1), false);
-        assert_eq!(put_replies, vec![ClientResp::Err(ClientError::Io)]);
-        let get_replies = drive(&mut node, get(2), true);
+        let submitted = node.step(put(1));
+        let fsync = fsync_ids(&submitted)[0];
+        let effects = node.step(Event::IoComplete {
+            id: fsync,
+            result: Err(IoError::FsyncFailed),
+        });
+        assert!(matches!(
+            effects[..],
+            [
+                Effect::Reply {
+                    resp: ClientResp::Err(ClientError::Io),
+                    ..
+                },
+                Effect::Halt
+            ]
+        ));
+        assert!(node.step(get(2)).is_empty());
+        assert!(node
+            .step(Event::TimerFired {
+                timer: TIMER_HEARTBEAT
+            })
+            .is_empty());
+        node.step(Event::Recover { durable: vec![] });
+        elect_solo(&mut node);
         assert_eq!(
-            get_replies,
-            vec![ClientResp::Ok {
-                value: b"v".to_vec()
-            }]
+            drive(&mut node, get(3), true),
+            vec![ClientResp::Err(ClientError::NotFound)]
         );
-        assert!(node.durable().last_index >= crate::types::Index(2));
+    }
+
+    /// Two attempts of one request are waiting, so both get an answer.
+    #[test]
+    fn halt_answers_every_waiting_attempt() {
+        let mut node = solo_leader();
+        let submitted = node.step(put(1));
+        assert!(node.step(put(1)).is_empty());
+        let effects = node.step(Event::IoComplete {
+            id: fsync_ids(&submitted)[0],
+            result: Err(IoError::FsyncFailed),
+        });
+        let io = effects
+            .iter()
+            .filter(|e| matches!(e, Effect::Reply { .. }))
+            .count();
+        assert_eq!(io, 2);
     }
 
     #[test]
@@ -390,10 +427,11 @@ mod tests {
     #[test]
     fn append_err_does_not_apply() {
         let mut node = solo_leader();
+        let applied = node.last_applied();
         let put_replies = drive_results(&mut node, put(1), false, true);
         assert_eq!(put_replies, vec![ClientResp::Err(ClientError::Io)]);
-        let get_replies = drive(&mut node, get(2), true);
-        assert_eq!(get_replies, vec![ClientResp::Err(ClientError::NotFound)]);
+        assert_eq!(node.last_applied(), applied);
+        assert!(drive(&mut node, get(2), true).is_empty());
     }
 
     #[test]

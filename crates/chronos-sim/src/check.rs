@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::disk::SimDisk;
 use chronos_protocol::{
     Index, LogEntry, Message, Node, NodeId, PersistCookie, Role, Term, Timestamp,
 };
@@ -22,6 +23,7 @@ pub enum CheckName {
     CommitIndexMonotonic,
     CurrentTermCommit,
     MatchIndexSelfFsync,
+    CommitNotDurable,
     Linearizability,
     CheckerCapacity,
     UnmatchedReply,
@@ -76,6 +78,7 @@ impl CheckName {
             Self::CommitIndexMonotonic => "CommitIndexMonotonic",
             Self::CurrentTermCommit => "CurrentTermCommit",
             Self::MatchIndexSelfFsync => "MatchIndexSelfFsync",
+            Self::CommitNotDurable => "CommitNotDurable",
             Self::Linearizability => "Linearizability",
             Self::CheckerCapacity => "CheckerCapacity",
             Self::UnmatchedReply => "UnmatchedReply",
@@ -95,6 +98,7 @@ impl CheckName {
             "CommitIndexMonotonic" => Some(Self::CommitIndexMonotonic),
             "CurrentTermCommit" => Some(Self::CurrentTermCommit),
             "MatchIndexSelfFsync" => Some(Self::MatchIndexSelfFsync),
+            "CommitNotDurable" => Some(Self::CommitNotDurable),
             "Linearizability" => Some(Self::Linearizability),
             "CheckerCapacity" => Some(Self::CheckerCapacity),
             "UnmatchedReply" => Some(Self::UnmatchedReply),
@@ -115,6 +119,8 @@ pub struct CheckView<'a> {
     pub nodes: &'a [Node],
     pub alive: &'a [bool],
     pub life: &'a [u64],
+    /// Includes the disks of crashed nodes: their durable bytes still count.
+    pub disks: &'a [SimDisk],
 }
 
 #[derive(Clone, Debug)]
@@ -143,62 +149,62 @@ impl Checker {
         self.es_ok
     }
 
+    /// Persist-before-send and persist-before-ack, judged by the bytes on `disk`. The node's own
+    /// `durable()` claim is not consulted: a wrong claim is one of the bugs to catch.
+    /// `mem` is the sender's in-memory log, sentinel included.
     pub fn observe_send(
         &self,
         from: NodeId,
         to: NodeId,
         msg: &Message,
-        durable: PersistCookie,
+        mem: &[LogEntry],
+        disk: &SimDisk,
     ) -> Result<(), CheckFail> {
-        match msg {
-            Message::RequestVote { term, .. } => {
-                if durable.term == *term && durable.voted_for == Some(from) {
-                    Ok(())
-                } else {
-                    Err(CheckFail::new(
-                        CheckName::PersistBeforeSend,
-                        format!(
-                            "node {from:?} sent RequestVote term {} with durable term={} voted_for={:?}",
-                            term.0, durable.term.0, durable.voted_for
-                        ),
-                    ))
-                }
-            }
+        let (term, vote) = match msg {
+            Message::RequestVote { term, .. } => (*term, from),
             Message::RequestVoteResp {
                 term,
                 granted: true,
-            } => {
-                if durable.term == *term && durable.voted_for == Some(to) {
-                    Ok(())
-                } else {
-                    Err(CheckFail::new(
-                        CheckName::PersistBeforeSend,
-                        format!(
-                            "node {from:?} granted vote to {to:?} term {} with durable term={} voted_for={:?}",
-                            term.0, durable.term.0, durable.voted_for
-                        ),
-                    ))
-                }
-            }
+            } => (*term, to),
             Message::AppendEntriesResp {
+                term,
                 success: true,
                 match_index,
-                ..
             } => {
-                if durable.last_index >= *match_index {
-                    Ok(())
-                } else {
-                    Err(CheckFail::new(
-                        CheckName::PersistBeforeAck,
-                        format!(
-                            "node {from:?} acked match_index {} with durable last_index {}",
-                            match_index.0, durable.last_index.0
-                        ),
-                    ))
+                let view = disk.view();
+                let n = match_index.0 as usize;
+                let held = view.log.get(..n);
+                if view.term >= *term && held.is_some() && held == mem.get(1..=n) {
+                    return Ok(());
                 }
+                return Err(CheckFail::new(
+                    CheckName::PersistBeforeAck,
+                    format!(
+                        "node {from:?} acked match_index {n} term {} but disk has term {} and {} entries{}",
+                        term.0,
+                        view.term.0,
+                        view.log.len(),
+                        if held.is_some() && held != mem.get(1..=n) {
+                            ", not the acked ones"
+                        } else {
+                            ""
+                        }
+                    ),
+                ));
             }
-            _ => Ok(()),
+            _ => return Ok(()),
+        };
+        let view = disk.view();
+        if view.term == term && view.voted_for == Some(vote) {
+            return Ok(());
         }
+        Err(CheckFail::new(
+            CheckName::PersistBeforeSend,
+            format!(
+                "node {from:?} sent a vote for {vote:?} in term {} but disk has term {} voted_for {:?}",
+                term.0, view.term.0, view.voted_for
+            ),
+        ))
     }
 
     pub fn after_event(&mut self, view: CheckView<'_>, engineering: bool) -> Result<(), CheckFail> {
@@ -327,33 +333,27 @@ impl Checker {
         for (a, left) in alive.iter().enumerate() {
             for right in alive.iter().skip(a + 1) {
                 let max = left.last_log_index().min(right.last_log_index());
-                for i in 0..=max.0 {
-                    let idx = Index(i);
-                    let Some(lt) = left.log().term_at(idx) else {
-                        continue;
-                    };
-                    let Some(rt) = right.log().term_at(idx) else {
-                        continue;
-                    };
-                    if lt != rt {
-                        continue;
-                    }
-                    for k in 0..=i {
-                        let ki = Index(k);
-                        if left.log().entry(ki) != right.log().entry(ki) {
-                            return Err(CheckFail::new(
-                                CheckName::LogMatching,
-                                format!(
-                                    "nodes {:?} and {:?} share ({}, term {}) but prefixes differ at {}",
-                                    left.id(),
-                                    right.id(),
-                                    i,
-                                    lt.0,
-                                    k
-                                ),
-                            ));
-                        }
-                    }
+                // The highest shared (index, term) covers every lower one.
+                let Some(top) = (0..=max.0).rev().map(Index).find(|&i| {
+                    let term = left.log().term_at(i);
+                    term.is_some() && term == right.log().term_at(i)
+                }) else {
+                    continue;
+                };
+                let differs = (0..=top.0)
+                    .find(|&k| left.log().entry(Index(k)) != right.log().entry(Index(k)));
+                if let Some(k) = differs {
+                    return Err(CheckFail::new(
+                        CheckName::LogMatching,
+                        format!(
+                            "nodes {:?} and {:?} share ({}, term {}) but prefixes differ at {}",
+                            left.id(),
+                            right.id(),
+                            top.0,
+                            left.log().term_at(top).unwrap_or_default().0,
+                            k
+                        ),
+                    ));
                 }
             }
         }
@@ -403,6 +403,9 @@ impl Checker {
                                 ));
                             }
                         }
+                    }
+                    if engineering {
+                        commit_is_durable(view, node, cur)?;
                     }
                     for n in prev.0.saturating_add(1)..=cur.0 {
                         let idx = Index(n);
@@ -537,6 +540,29 @@ impl Default for Checker {
     }
 }
 
+/// A leader may commit an index only when a majority of disks hold that exact log prefix.
+fn commit_is_durable(view: &CheckView<'_>, leader: &Node, commit: Index) -> Result<(), CheckFail> {
+    let n = commit.0 as usize;
+    let want = leader.log().entries().get(1..=n);
+    let held = view
+        .disks
+        .iter()
+        .filter(|d| want.is_some() && d.view().log.get(..n) == want)
+        .count();
+    if held * 2 > view.disks.len() {
+        return Ok(());
+    }
+    Err(CheckFail::new(
+        CheckName::CommitNotDurable,
+        format!(
+            "leader {:?} term {} committed index {n} held by {held} of {} disks",
+            leader.id(),
+            leader.current_term().0,
+            view.disks.len()
+        ),
+    ))
+}
+
 fn alive_at(view: &CheckView<'_>, i: usize) -> bool {
     view.alive.get(i).copied().unwrap_or(false)
 }
@@ -591,20 +617,86 @@ pub fn majority_fully_connected(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chronos_protocol::{NodeId, PersistCookie, Term, Timestamp};
+    use chronos_protocol::{encode_record, LogPayload, WalRecord};
+
+    fn noop(term: u64) -> LogEntry {
+        LogEntry {
+            term: Term(term),
+            payload: LogPayload::NoOp,
+        }
+    }
+
+    fn disk_with(records: &[WalRecord]) -> SimDisk {
+        let mut disk = SimDisk::new();
+        for r in records {
+            disk.bytes.extend(encode_record(r).unwrap());
+        }
+        disk.durable_len = disk.bytes.len();
+        disk
+    }
+
+    fn meta(term: u64, vote: Option<u8>) -> WalRecord {
+        WalRecord::Meta {
+            term: Term(term),
+            voted_for: vote.map(NodeId),
+        }
+    }
+
+    fn ack(term: u64, match_index: u64) -> Message {
+        Message::AppendEntriesResp {
+            term: Term(term),
+            success: true,
+            match_index: Index(match_index),
+        }
+    }
+
+    fn send(msg: &Message, mem: &[LogEntry], disk: &SimDisk) -> Option<CheckName> {
+        Checker::new()
+            .observe_send(NodeId(0), NodeId(1), msg, mem, disk)
+            .err()
+            .map(|e| e.check)
+    }
 
     #[test]
-    fn request_vote_without_durable_cookie_fails() {
-        let c = Checker::new();
+    fn request_vote_needs_the_vote_on_disk() {
         let msg = Message::RequestVote {
             term: Term(1),
             last_log_index: Index(0),
             last_log_term: Term(0),
         };
-        let err = c
-            .observe_send(NodeId(0), NodeId(1), &msg, PersistCookie::default())
-            .unwrap_err();
-        assert_eq!(err.check, CheckName::PersistBeforeSend);
+        let before = Some(CheckName::PersistBeforeSend);
+        assert_eq!(send(&msg, &[], &SimDisk::new()), before);
+        assert_eq!(send(&msg, &[], &disk_with(&[meta(1, None)])), before);
+        assert_eq!(send(&msg, &[], &disk_with(&[meta(1, Some(0))])), None);
+    }
+
+    #[test]
+    fn ack_needs_the_same_entries_and_term_on_disk() {
+        let mem = [noop(0), noop(1), noop(2)];
+        let one = WalRecord::Entry(noop(1));
+        let two = WalRecord::Entry(noop(2));
+        let early = Some(CheckName::PersistBeforeAck);
+        let good = disk_with(&[meta(2, None), one.clone(), two.clone()]);
+        assert_eq!(send(&ack(2, 2), &mem, &good), None);
+        // Too short.
+        let short = disk_with(&[meta(2, None), one.clone()]);
+        assert_eq!(send(&ack(2, 2), &mem, &short), early);
+        // Long enough, but index 2 is still the entry the node cut from memory.
+        let stale = disk_with(&[meta(2, None), one.clone(), one.clone()]);
+        assert_eq!(send(&ack(2, 2), &mem, &stale), early);
+        // Entries are there, the term is not.
+        let old_term = disk_with(&[meta(1, None), one, two]);
+        assert_eq!(send(&ack(2, 2), &mem, &old_term), early);
+    }
+
+    #[test]
+    fn bytes_past_the_durable_length_do_not_count() {
+        let mut disk = disk_with(&[meta(1, None), WalRecord::Entry(noop(1))]);
+        disk.durable_len -= 1;
+        assert_eq!(
+            send(&ack(1, 1), &[noop(0), noop(1)], &disk),
+            Some(CheckName::PersistBeforeAck)
+        );
     }
 
     #[test]
@@ -630,37 +722,6 @@ mod tests {
     }
 
     #[test]
-    fn request_vote_with_covering_cookie_passes() {
-        let c = Checker::new();
-        let msg = Message::RequestVote {
-            term: Term(1),
-            last_log_index: Index(0),
-            last_log_term: Term(0),
-        };
-        let durable = PersistCookie {
-            term: Term(1),
-            voted_for: Some(NodeId(0)),
-            last_index: Index(0),
-            last_term: Term(0),
-        };
-        assert!(c.observe_send(NodeId(0), NodeId(1), &msg, durable).is_ok());
-    }
-
-    #[test]
-    fn ae_success_before_durable_index_fails() {
-        let c = Checker::new();
-        let msg = Message::AppendEntriesResp {
-            term: Term(1),
-            success: true,
-            match_index: Index(3),
-        };
-        let err = c
-            .observe_send(NodeId(1), NodeId(0), &msg, PersistCookie::default())
-            .unwrap_err();
-        assert_eq!(err.check, CheckName::PersistBeforeAck);
-    }
-
-    #[test]
     fn majority_clique_of_two_in_three() {
         let alive = [true, true, false];
         assert!(majority_fully_connected(3, &alive, |_, _| true));
@@ -678,6 +739,7 @@ mod tests {
             nodes: &nodes,
             alive: &alive,
             life: &life,
+            disks: &[],
         };
         assert!(c
             .check_liveness(Timestamp(100), Timestamp(0), 50, view, true)
@@ -695,6 +757,7 @@ mod tests {
             nodes: &nodes,
             alive: &alive,
             life: &life,
+            disks: &[],
         };
         assert!(c
             .check_liveness(Timestamp(1_000), Timestamp(0), 50, view, false)

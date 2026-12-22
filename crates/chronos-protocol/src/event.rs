@@ -43,6 +43,9 @@ const MSG_REQUEST_VOTE_RESP: u8 = 2;
 const MSG_APPEND_ENTRIES: u8 = 3;
 const MSG_APPEND_ENTRIES_RESP: u8 = 4;
 
+/// Smallest encoded log entry: term plus payload tag. Caps what a claimed count can allocate.
+const MIN_ENTRY_BYTES: usize = 9;
+
 impl Message {
     pub fn encode(&self) -> Option<Vec<u8>> {
         let mut buf = Vec::new();
@@ -119,7 +122,7 @@ impl Message {
                 let prev_index = Index(read_u64_le(data, &mut pos)?);
                 let prev_term = Term(read_u64_le(data, &mut pos)?);
                 let n = read_u32_le(data, &mut pos)? as usize;
-                let mut entries = Vec::with_capacity(n);
+                let mut entries = Vec::with_capacity(n.min(data.len() / MIN_ENTRY_BYTES));
                 for _ in 0..n {
                     entries.push(decode_log_entry(data, &mut pos)?);
                 }

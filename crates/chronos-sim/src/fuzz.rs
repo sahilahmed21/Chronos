@@ -15,11 +15,20 @@ use crate::scheduler::WorldEvent;
 use crate::trace::digest_hex;
 
 const MAX_CLIENT_OPS: usize = 40;
-const MAX_EXTRAS: usize = 64;
+/// Room for every client op, one retry each, and the faults.
+const MAX_EXTRAS: usize = 96;
 const ELECTION_MIN_NS: u64 = 150_000_000;
 const ELECTION_MAX_NS: u64 = 300_000_000;
 const HEARTBEAT_NS: u64 = 50_000_000;
 const SLOW_FSYNC_EXTRA_NS: u64 = 50_000_000;
+/// `T_ns` of the liveness property in `docs/02-architecture.md`.
+const QUIET_NS: u64 = 10 * ELECTION_MAX_NS;
+/// Share of client requests sent to the current leader. The rest go to a random node, which
+/// keeps `NotLeader` replies and deposed leaders covered.
+const TO_LEADER_PPM: u32 = 750_000;
+/// Share of client requests sent a second time with the same request id.
+const RETRY_PPM: u32 = 250_000;
+const RETRY_MAX_NS: u64 = 1_000_000_000;
 
 /// Fault knobs for a run. Default is P3-safe: lie off, ppm 0, buggify off.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,7 +40,7 @@ pub struct FaultConfig {
     pub buggify_slow_fsync: bool,
     pub buggify_fsync_extra_ns: u64,
     pub buggify_election_edge_max: bool,
-    pub buggify_reject_ok_ae: bool,
+    pub buggify_reject_ok_ae: u8,
 }
 
 impl Default for FaultConfig {
@@ -45,7 +54,7 @@ impl Default for FaultConfig {
             buggify_slow_fsync: false,
             buggify_fsync_extra_ns: 0,
             buggify_election_edge_max: false,
-            buggify_reject_ok_ae: false,
+            buggify_reject_ok_ae: 0,
         }
     }
 }
@@ -80,6 +89,7 @@ pub struct Coverage {
     pub crash: bool,
     pub partition: bool,
     pub fsync_err: bool,
+    pub append_err: bool,
     pub drop: bool,
     pub dup: bool,
     pub buggify: bool,
@@ -126,6 +136,9 @@ pub fn coverage_observed_flags(c: &Coverage) -> Vec<&'static str> {
     }
     if c.fsync_err {
         flags.push("fsync_err");
+    }
+    if c.append_err {
+        flags.push("append_err");
     }
     if c.drop {
         flags.push("drop");
@@ -277,11 +290,12 @@ pub fn encode_config(cfg: &SimConfig) -> Vec<u8> {
     buf.push(u8::from(cfg.buggify_slow_fsync));
     put_u64_le(&mut buf, cfg.buggify_fsync_extra_ns);
     buf.push(u8::from(cfg.buggify_election_edge_max));
-    buf.push(u8::from(cfg.buggify_reject_ok_ae));
+    buf.push(cfg.buggify_reject_ok_ae);
     buf.push(u8::from(cfg.record_roles));
     buf.push(u8::from(cfg.check_safety));
     buf.push(u8::from(cfg.check_engineering));
     buf.push(u8::from(cfg.check_liveness));
+    put_u64_le(&mut buf, cfg.quiet_ns);
     buf
 }
 
@@ -330,7 +344,14 @@ pub fn swarm_plan_with(seed: u64, w: &Workload) -> SwarmPlan {
     let dup_ppm = rng.delay_ns(0, dup_hi) as u32;
     let slow = profile == Profile::Brutal && rng.bool(500_000);
     let edge = profile == Profile::Brutal && rng.bool(500_000);
-    let reject = profile == Profile::Brutal && rng.bool(250_000);
+    let reject = if profile == Profile::Brutal && rng.bool(250_000) {
+        // A minority, so the cluster must make progress without these nodes.
+        let first = pick_idx(&mut rng, usize::from(n));
+        let count = usize::from(n - 1) / 2;
+        (0..count).fold(0u8, |mask, k| mask | 1 << ((first + k) % usize::from(n)))
+    } else {
+        0
+    };
     let cfg = SimConfig {
         n,
         election_min_ns: ELECTION_MIN_NS,
@@ -354,6 +375,7 @@ pub fn swarm_plan_with(seed: u64, w: &Workload) -> SwarmPlan {
         check_safety: true,
         check_engineering: true,
         check_liveness: false,
+        quiet_ns: QUIET_NS,
     };
     let extras = plan_extras(&mut rng, profile, &cfg, w);
     SwarmPlan {
@@ -454,6 +476,9 @@ pub(crate) fn finish_report(
         fsync_err: extras
             .iter()
             .any(|(_, e)| matches!(e, WorldEvent::FailNextFsync { .. })),
+        append_err: extras
+            .iter()
+            .any(|(_, e)| matches!(e, WorldEvent::FailNextAppend { .. })),
         drop: cluster
             .dropped()
             .iter()
@@ -461,7 +486,7 @@ pub(crate) fn finish_report(
         dup: cluster.dup_sends() > 0,
         buggify: cfg.buggify_slow_fsync
             || cfg.buggify_election_edge_max
-            || cfg.buggify_reject_ok_ae,
+            || cfg.buggify_reject_ok_ae != 0,
         torn: cluster.torn_applied(),
     };
     RunReport {
@@ -759,6 +784,20 @@ fn plan_extras(
         extras.push((at, WorldEvent::FailNextFsync { node }));
     }
 
+    let n_append = match profile {
+        Profile::Calm => 0,
+        Profile::Brutal => rng.delay_ns(0, 2),
+    };
+    for _ in 0..n_append {
+        let Some(at) = pick_time(rng, cfg.max_ns) else {
+            break;
+        };
+        let Some(node) = pick_live(rng, cfg.n, &downs, at) else {
+            continue;
+        };
+        extras.push((at, WorldEvent::FailNextAppend { node }));
+    }
+
     let n_ops = match (w.ops, profile) {
         (Some(n), _) => n,
         (None, Profile::Calm) => rng.delay_ns(8, 16) as usize,
@@ -766,7 +805,6 @@ fn plan_extras(
     };
     let n_ops = n_ops.min(MAX_CLIENT_OPS);
     let mut next_req = [0u64, 1, 1];
-    let mut last_client: Option<(Timestamp, WorldEvent)> = None;
     for _ in 0..n_ops {
         if extras.len() + 1 > MAX_EXTRAS {
             break;
@@ -802,29 +840,38 @@ fn plan_extras(
                 },
             }
         };
-        let ev = WorldEvent::ClientInject {
-            node,
-            req: ClientReq {
-                client: ClientId(client_i as u64),
-                request: RequestId(request),
-                cmd,
-            },
+        let req = ClientReq {
+            client: ClientId(client_i as u64),
+            request: RequestId(request),
+            cmd,
         };
-        extras.push((at, ev.clone()));
-        last_client = Some((at, ev));
-    }
-    if profile == Profile::Brutal && rng.bool(50_000) {
-        if let Some((at, ev)) = last_client {
-            if extras.len() < MAX_EXTRAS {
-                if let Some(retry_at) = pick_time_from(rng, at.0.saturating_add(1), cfg.max_ns) {
-                    extras.push((retry_at, ev));
-                }
-            }
+        extras.push((at, client_event(rng, node, req.clone())));
+        if rng.bool(RETRY_PPM) && extras.len() < MAX_EXTRAS {
+            let latest = cfg.max_ns.min(at.0.saturating_add(RETRY_MAX_NS));
+            let Some(again) = pick_time_from(rng, at.0.saturating_add(1), latest) else {
+                continue;
+            };
+            let Some(node) = pick_live(rng, cfg.n, &downs, again) else {
+                continue;
+            };
+            extras.push((again, client_event(rng, node, req)));
         }
     }
     debug_assert!(timestamps_within(&extras, cfg.max_ns));
     debug_assert!(crash_windows_disjoint(&extras));
     extras
+}
+
+/// One client attempt, aimed at the leader or at `node`.
+fn client_event(rng: &mut Rng, node: NodeId, req: ClientReq) -> WorldEvent {
+    if rng.bool(TO_LEADER_PPM) {
+        WorldEvent::ClientToLeader {
+            fallback: node,
+            req,
+        }
+    } else {
+        WorldEvent::ClientInject { node, req }
+    }
 }
 
 /// Picks a random timestamp between 1 and `max_ns`.
@@ -987,23 +1034,12 @@ fn encode_extra(buf: &mut Vec<u8>, ev: &WorldEvent) -> bool {
         }
         WorldEvent::ClientInject { node, req } => {
             buf.push(2);
-            buf.push(node.0);
-            put_u64_le(buf, req.client.0);
-            put_u64_le(buf, req.request.0);
-            match &req.cmd {
-                Cmd::Get { key } => {
-                    buf.push(0);
-                    put_u32_le(buf, key.len() as u32);
-                    buf.extend_from_slice(key);
-                }
-                Cmd::Put { key, value } => {
-                    buf.push(1);
-                    put_u32_le(buf, key.len() as u32);
-                    buf.extend_from_slice(key);
-                    put_u32_le(buf, value.len() as u32);
-                    buf.extend_from_slice(value);
-                }
-            }
+            encode_client(buf, *node, req);
+            true
+        }
+        WorldEvent::ClientToLeader { fallback, req } => {
+            buf.push(6);
+            encode_client(buf, *fallback, req);
             true
         }
         WorldEvent::Recover { node } => {
@@ -1016,7 +1052,32 @@ fn encode_extra(buf: &mut Vec<u8>, ev: &WorldEvent) -> bool {
             buf.push(node.0);
             true
         }
+        WorldEvent::FailNextAppend { node } => {
+            buf.push(5);
+            buf.push(node.0);
+            true
+        }
         _ => false,
+    }
+}
+
+fn encode_client(buf: &mut Vec<u8>, node: NodeId, req: &ClientReq) {
+    buf.push(node.0);
+    put_u64_le(buf, req.client.0);
+    put_u64_le(buf, req.request.0);
+    match &req.cmd {
+        Cmd::Get { key } => {
+            buf.push(0);
+            put_u32_le(buf, key.len() as u32);
+            buf.extend_from_slice(key);
+        }
+        Cmd::Put { key, value } => {
+            buf.push(1);
+            put_u32_le(buf, key.len() as u32);
+            buf.extend_from_slice(key);
+            put_u32_le(buf, value.len() as u32);
+            buf.extend_from_slice(value);
+        }
     }
 }
 
@@ -1039,15 +1100,24 @@ mod tests {
                 | WorldEvent::Partition { .. }
                 | WorldEvent::ClientInject { .. }
                 | WorldEvent::Recover { .. }
+                | WorldEvent::ClientToLeader { .. }
                 | WorldEvent::FailNextFsync { .. }
+                | WorldEvent::FailNextAppend { .. }
         )
     }
 
+    /// Distinct requests. A retry is the same operation.
     fn client_op_count(extras: &[(Timestamp, WorldEvent)]) -> usize {
         extras
             .iter()
-            .filter(|(_, e)| matches!(e, WorldEvent::ClientInject { .. }))
-            .count()
+            .filter_map(|(_, e)| match e {
+                WorldEvent::ClientInject { req, .. } | WorldEvent::ClientToLeader { req, .. } => {
+                    Some((req.client, req.request))
+                }
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
     }
 
     #[test]
@@ -1066,7 +1136,7 @@ mod tests {
         let plan = swarm_plan_with(3, &w);
         assert_eq!(plan.cfg.max_ns, 1_000_000_000);
         assert!(client_op_count(&plan.extras) >= 30);
-        assert!(client_op_count(&plan.extras) <= MAX_CLIENT_OPS + 1);
+        assert!(client_op_count(&plan.extras) <= MAX_CLIENT_OPS);
         assert!(timestamps_within(&plan.extras, plan.cfg.max_ns));
     }
 
@@ -1081,14 +1151,19 @@ mod tests {
     }
 
     #[test]
-    fn swarm_never_enables_lie_or_liveness() {
+    fn swarm_plans_stay_within_the_fault_model() {
         for seed in 0..64 {
             let plan = swarm_plan(seed);
             assert!(
                 !plan.cfg.fsync_ok_but_not_durable,
                 "seed {seed} enabled fsync-lie"
             );
-            assert!(!plan.cfg.check_liveness, "seed {seed} enabled liveness");
+            assert!(plan.cfg.quiet_ns > 0, "seed {seed} never checks progress");
+            let nacking = plan.cfg.buggify_reject_ok_ae.count_ones();
+            assert!(
+                nacking * 2 < u32::from(plan.cfg.n),
+                "seed {seed} cannot commit"
+            );
             assert!(plan.cfg.check_safety);
             assert!(plan.cfg.check_engineering);
             assert!(plan.cfg.n == 3 || plan.cfg.n == 5);
@@ -1251,6 +1326,7 @@ mod tests {
                 crash: false,
                 partition: false,
                 fsync_err: false,
+                append_err: false,
                 drop: false,
                 dup: false,
                 buggify: false,
@@ -1531,6 +1607,7 @@ mod tests {
             crash: true,
             partition: true,
             fsync_err: false,
+            append_err: false,
             drop: false,
             dup: false,
             buggify: false,
@@ -1542,6 +1619,7 @@ mod tests {
             crash: true,
             partition: false,
             fsync_err: false,
+            append_err: false,
             drop: false,
             dup: false,
             buggify: false,
@@ -1568,6 +1646,7 @@ mod tests {
             crash: false,
             partition: false,
             fsync_err: false,
+            append_err: false,
             drop: false,
             dup: false,
             buggify: false,
@@ -1590,6 +1669,7 @@ mod tests {
             crash: false,
             partition: false,
             fsync_err: false,
+            append_err: false,
             drop: false,
             dup: false,
             buggify: true,
@@ -1621,6 +1701,7 @@ mod tests {
             crash: true,
             partition: true,
             fsync_err: false,
+            append_err: false,
             drop: false,
             dup: false,
             buggify: false,

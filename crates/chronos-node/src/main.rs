@@ -34,17 +34,13 @@ fn run() -> io::Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("chronos.wal"));
 
-    let mut disk = FileDisk::open(&path)?;
-    let durable = disk.load_and_truncate()?;
+    let (mut disk, durable) = FileDisk::open(&path)?;
     let mut node = Node::new(NodeId(0), Vec::new());
-    drive(&mut node, &mut disk, Event::Recover { durable });
-    drive(
-        &mut node,
-        &mut disk,
-        Event::TimerFired {
-            timer: TIMER_ELECTION,
-        },
-    );
+    serve(&mut node, &mut disk, "recover", Event::Recover { durable })?;
+    let election = Event::TimerFired {
+        timer: TIMER_ELECTION,
+    };
+    serve(&mut node, &mut disk, "election", election)?;
 
     let put = Event::ClientRequest {
         req: ClientReq {
@@ -56,7 +52,7 @@ fn run() -> io::Result<()> {
             },
         },
     };
-    let put_replies = drive(&mut node, &mut disk, put);
+    serve(&mut node, &mut disk, "put", put)?;
     let get = Event::ClientRequest {
         req: ClientReq {
             client: ClientId(1),
@@ -64,14 +60,30 @@ fn run() -> io::Result<()> {
             cmd: Cmd::Get { key: b"k".to_vec() },
         },
     };
-    let get_replies = drive(&mut node, &mut disk, get);
+    serve(&mut node, &mut disk, "get", get)
+}
 
-    println!("put={put_replies:?}");
-    println!("get={get_replies:?}");
+/// Runs one event and prints its replies. A halted node is an error: the process must exit so a
+/// restart can recover from what is really on disk.
+fn serve(node: &mut Node, disk: &mut FileDisk, label: &str, event: Event) -> io::Result<()> {
+    let (replies, halted) = drive(node, disk, event);
+    if !replies.is_empty() {
+        println!("{label}={replies:?}");
+    }
+    if halted {
+        return Err(io::Error::other(format!(
+            "disk error during {label}: node halted, restart it to recover"
+        )));
+    }
     Ok(())
 }
 
-fn drive(node: &mut Node, disk: &mut FileDisk, event: Event) -> Vec<(ClientId, ClientResp)> {
+/// Runs `event` and every completion it causes. Returns the replies and whether the node halted.
+fn drive(
+    node: &mut Node,
+    disk: &mut FileDisk,
+    event: Event,
+) -> (Vec<(ClientId, ClientResp)>, bool) {
     let mut replies = Vec::new();
     let mut q = VecDeque::new();
     q.push_back(event);
@@ -83,9 +95,12 @@ fn drive(node: &mut Node, disk: &mut FileDisk, event: Event) -> Vec<(ClientId, C
                 replies.push((*to, resp.clone()));
             }
         }
+        if effects.contains(&Effect::Halt) {
+            return (replies, true);
+        }
         q.extend(completions);
     }
-    replies
+    (replies, false)
 }
 
 #[cfg(test)]
@@ -102,8 +117,7 @@ mod tests {
         let path = env::temp_dir().join(format!("chronos-p1-{}-{n}.wal", std::process::id()));
         let _ = std::fs::remove_file(&path);
 
-        let mut disk = FileDisk::open(&path).expect("open wal");
-        let durable = disk.load_and_truncate().expect("load");
+        let (mut disk, durable) = FileDisk::open(&path).expect("open wal");
         let mut node = Node::new(NodeId(0), Vec::new());
         drive(&mut node, &mut disk, Event::Recover { durable });
         drive(
@@ -114,7 +128,7 @@ mod tests {
             },
         );
 
-        let put_replies = drive(
+        let (put_replies, _) = drive(
             &mut node,
             &mut disk,
             Event::ClientRequest {
@@ -139,7 +153,7 @@ mod tests {
             )]
         );
 
-        let get_replies = drive(
+        let (get_replies, _) = drive(
             &mut node,
             &mut disk,
             Event::ClientRequest {

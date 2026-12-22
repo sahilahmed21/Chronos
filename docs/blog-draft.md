@@ -25,7 +25,7 @@ Delta debugging cuts six injected faults to the one that matters, and the tool e
 
 ## Does the checker catch real bugs?
 
-Five planted agent bugs, 2,000 brutal fault schedules: all five detected, and the reference agent produced zero false alarms. Over seeds 1..399 the median shrink went from five faults to one. The same discipline on the Raft side: six deliberate protocol bugs, four caught within 2,000 seeds (two of those only 4 and 1 times), all six within 100,000 (README, "Oracle detection power"). A checker you have not attacked is a guess.
+Five planted agent bugs, 2,000 brutal fault schedules: all five detected, and the reference agent produced zero false alarms. Over seeds 1..399 the median shrink went from five faults to one. The same discipline on the Raft side: eleven protocol bugs, five of them real ones this repo had, nine caught within 100,000 seeds and two missed (README, "Oracle detection power"). A checker you have not attacked is a guess.
 
 ## Reliability is a distribution
 

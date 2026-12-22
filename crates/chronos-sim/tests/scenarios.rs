@@ -3,9 +3,9 @@
 //! Spec: `docs/roadmap/P04-faults.md`. Cluster heap only; not `drive()`.
 
 use chronos_protocol::{
-    ClientId, ClientReq, ClientResp, Cmd, Message, NodeId, RequestId, Role, Timestamp,
+    ClientError, ClientId, ClientReq, ClientResp, Cmd, Message, NodeId, RequestId, Role, Timestamp,
 };
-use chronos_sim::{Cluster, DropRule, RpcKind, SimConfig, WorldEvent};
+use chronos_sim::{CheckName, Cluster, DropRule, RpcKind, SimConfig, WorldEvent};
 
 fn put_req() -> ClientReq {
     ClientReq {
@@ -372,4 +372,99 @@ fn buggify_slow_fsync_still_safe() {
         })
         .count();
     assert!(committed >= 2, "majority should have the committed put");
+}
+
+/// Predict: a leader whose append fails tells the client `Io`, restarts, and rejoins. The retry
+/// (same request id) succeeds on the new leader and every node ends with the same value.
+#[test]
+fn leader_append_failure_restarts_the_node_and_the_retry_succeeds() {
+    let cfg = SimConfig {
+        max_ns: 5_000_000_000,
+        ..raft_cfg()
+    };
+    let mut cluster = Cluster::new(31, cfg);
+    recover_all(&mut cluster);
+    let old = leader_of(&cluster).expect("leader");
+    cluster.fail_next_append(old);
+    cluster.inject_client(old, put_req());
+    while cluster.alive(old) {
+        assert!(cluster.step_once(), "halted node was never taken down");
+    }
+    assert_eq!(
+        cluster.replies(),
+        [(ClientId(1), ClientResp::Err(ClientError::Io))]
+    );
+    while leader_of(&cluster).is_none() {
+        assert!(cluster.step_once(), "no new leader");
+    }
+    let new = leader_of(&cluster).expect("new leader");
+    cluster.inject_client(new, put_req());
+    cluster.drain_horizon();
+    assert_election_safety(&cluster);
+    for i in 0..cluster.node_count() {
+        assert!(cluster.alive(NodeId(i)), "node {i} never came back");
+        let value = cluster.node(NodeId(i)).and_then(|n| n.kv_get(b"k"));
+        assert_eq!(value, Some(b"v".as_slice()), "node {i}");
+    }
+}
+
+/// Predict: faults that never healed by themselves do not outlive `max_ns`. The quiet period
+/// brings the node back, heals the cut, and the write is readable.
+#[test]
+fn quiet_period_repairs_the_cluster_and_reads_back_the_write() {
+    let cfg = SimConfig {
+        max_ns: 3_000_000_000,
+        quiet_ns: 3_000_000_000,
+        ..raft_cfg()
+    };
+    let mut cluster = Cluster::new(41, cfg);
+    recover_all(&mut cluster);
+    let leader = leader_of(&cluster).expect("leader");
+    let mut rest = others(3, leader);
+    let (a, b) = (rest.next().unwrap(), rest.next().unwrap());
+    cluster.inject_client(leader, put_req());
+    cluster.drain();
+    cluster.inject_crash(a);
+    cluster.inject_partition(leader, b, false);
+    cluster.drain_horizon();
+    assert_election_safety(&cluster);
+    assert!(cluster.alive(a));
+    assert!(cluster.connected(leader, b));
+    let read = (
+        ClientId(0),
+        ClientResp::Ok {
+            value: b"v".to_vec(),
+        },
+    );
+    assert!(cluster.replies().contains(&read), "{:?}", cluster.replies());
+}
+
+/// The progress check must be able to fail: a network that loses every AppendEntries, even in
+/// the quiet period, is a cluster that does nothing.
+#[test]
+fn a_cluster_that_never_commits_fails_the_quiet_period() {
+    let cfg = SimConfig {
+        max_ns: 1_000_000_000,
+        quiet_ns: 3_000_000_000,
+        ..raft_cfg()
+    };
+    let mut cluster = Cluster::new(42, cfg);
+    cluster.add_drop_rule(DropRule {
+        from: None,
+        to: None,
+        kind: Some(RpcKind::AppendEntries),
+    });
+    for i in 0..3 {
+        cluster.inject_recover(NodeId(i));
+    }
+    cluster.inject_at(
+        Timestamp(500_000_000),
+        WorldEvent::ClientToLeader {
+            fallback: NodeId(0),
+            req: put_req(),
+        },
+    );
+    cluster.drain_horizon();
+    let check = cluster.check_fail().map(|f| f.check);
+    assert_eq!(check, Some(CheckName::Liveness));
 }

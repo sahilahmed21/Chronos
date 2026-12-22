@@ -42,6 +42,12 @@ pub enum WorldEvent {
         node: NodeId,
         req: ClientReq,
     },
+    /// A client that knows who leads. Resolved when applied (and traced as `ClientInject`) to
+    /// the live leader with the highest term, or `fallback` when there is none.
+    ClientToLeader {
+        fallback: NodeId,
+        req: ClientReq,
+    },
     Recover {
         node: NodeId,
     },
@@ -52,6 +58,9 @@ pub enum WorldEvent {
         reason: DropReason,
     },
     FailNextFsync {
+        node: NodeId,
+    },
+    FailNextAppend {
         node: NodeId,
     },
 }
