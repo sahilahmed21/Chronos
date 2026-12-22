@@ -1,6 +1,6 @@
 # Decisions I must be able to defend
 
-Fill in each answer yourself, in under five lines and without looking at the code. An answer you cannot write from memory is a gap to study, not a line to copy. Source of the questions: `NEXT_PHASES.md` section 6.
+Fill in each answer yourself, in under five lines and without looking at the code. An answer you cannot write from memory is a gap to study, not a line to copy.
 
 1. Why must `RequestVote` wait for the term/votedFor fsync? Describe the crash that breaks it.
    -

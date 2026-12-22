@@ -17,3 +17,7 @@ docs/plan/
 docs/roadmap/
 docs/testing/
 docs/HANDOFF.md
+
+# Python bytecode
+__pycache__/
+*.pyc
