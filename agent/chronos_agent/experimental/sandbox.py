@@ -3,7 +3,7 @@
 Boundary: new user/pid/ipc/uts/net namespaces, empty environment, read-only /usr, a private
 /tmp, and only `workspace` writable (mounted at /work). Limits: address space, file size,
 wall clock, captured output. This is process-level isolation on a shared kernel, not a VM:
-a kernel or bubblewrap escape defeats it (see SandboxEscapeBench in NEXT_PHASES.md).
+a kernel or bubblewrap escape defeats it.
 """
 import os
 import shutil
