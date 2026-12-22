@@ -10,7 +10,7 @@ use chronos_protocol::{
     Mutant, Node, NodeId, RequestId, Role, Term, TimerId, TimerKind, Timestamp,
 };
 
-use crate::check::{majority_fully_connected, CheckFail, CheckView, Checker, NodeSnap};
+use crate::check::{majority_fully_connected, CheckFail, CheckName, CheckView, Checker, NodeSnap};
 use crate::disk::SimDisk;
 use crate::fuzz::FaultConfig;
 use crate::history::History;
@@ -61,11 +61,15 @@ pub struct SimConfig {
     pub buggify_slow_fsync: bool,
     pub buggify_fsync_extra_ns: u64,
     pub buggify_election_edge_max: bool,
-    pub buggify_reject_ok_ae: bool,
+    /// Bit `i` set: node `i` nacks every matching AppendEntries. Set only a minority, or
+    /// nothing can ever commit.
+    pub buggify_reject_ok_ae: u8,
     pub record_roles: bool,
     pub check_safety: bool,
     pub check_engineering: bool,
     pub check_liveness: bool,
+    /// Length of the fault-free period after `max_ns`. 0 = none. See `run_quiet_period`.
+    pub quiet_ns: u64,
 }
 
 impl Default for SimConfig {
@@ -89,11 +93,12 @@ impl Default for SimConfig {
             buggify_slow_fsync: false,
             buggify_fsync_extra_ns: 0,
             buggify_election_edge_max: false,
-            buggify_reject_ok_ae: false,
+            buggify_reject_ok_ae: 0,
             record_roles: false,
             check_safety: true,
             check_engineering: true,
             check_liveness: false,
+            quiet_ns: 0,
         }
     }
 }
@@ -114,6 +119,20 @@ impl SimConfig {
     }
 }
 
+/// Send delay for a schedule replay with no recorded value. Never 0: a leader resends on
+/// every nack, so a zero-delay network would loop forever at one timestamp.
+const SCHEDULE_MIN_SEND_NS: u64 = 1_000_000;
+
+/// Gap between the default election timeouts of neighbouring node ids.
+const ELECTION_STAGGER_NS: u64 = 20_000_000;
+
+/// Longest network, I/O and jitter delay in the quiet period. Far below the spread of election
+/// timeouts, so split votes cannot last and be mistaken for a liveness bug.
+const QUIET_DELAY_NS: u64 = 1_000_000;
+
+/// Client id of the reads in the quiet period. The swarm's own clients are 1 and 2.
+const QUIET_CLIENT: ClientId = ClientId(0);
+
 /// Content-addressed send identity. Not `MsgId` (that is an enqueue ordinal).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SendKey {
@@ -123,28 +142,35 @@ pub struct SendKey {
 }
 
 /// One recorded loss or duplicate of an encoded RPC.
+///
+/// `nth` counts earlier sends with the same content. Heartbeats repeat byte for byte, so
+/// without it a dropped fifth heartbeat would replay as a dropped first one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeliveryToken {
     pub from: NodeId,
     pub to: NodeId,
     pub hash: [u8; 32],
+    pub nth: u32,
 }
 
 /// Delays captured from a probabilistic drain (send, I/O, election, heartbeat).
-/// Bound to the *full* recorded run only (`DelayBind::Recorded`). Subset DD
-/// uses `DelayBind::Defaults`.
+/// Read only under `DelayBind::Recorded`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplayBook {
     pub send_delay: BTreeMap<SendKey, VecDeque<u64>>,
     pub io_delay: BTreeMap<(u8, u64, u8), VecDeque<u64>>,
     pub election: BTreeMap<(u8, u64), VecDeque<u64>>,
     pub heartbeat: BTreeMap<(u8, u64), VecDeque<u64>>,
+    /// Torn bytes kept per crash `(time, node)`. Crashes after a `Halt` are not in the plan, so
+    /// replay finds their torn length here.
+    pub torn: BTreeMap<(u64, u8), u64>,
 }
 
 /// Whether schedule replay may consume `ReplayBook` FIFOs.
 ///
-/// `Recorded` is only legal for the unfiltered schedule (same sends as the
-/// observe run). Subsets use `Defaults` so they cannot steal another send's delay.
+/// `Recorded` replays the full schedule exactly. On a subset, a send the full run never
+/// made falls back to its default delay. `Defaults` ignores the book, so its result
+/// replays from the atoms alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DelayBind {
     Recorded,
@@ -165,7 +191,6 @@ enum DrainPolicy {
 /// Extra choices observed during a swarm drain (torn, drops, dups, delays).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ObservedSchedule {
-    pub crash_torn: BTreeMap<(u64, u8), u64>,
     pub drops: Vec<DeliveryToken>,
     pub dups: Vec<DeliveryToken>,
     pub book: ReplayBook,
@@ -180,15 +205,6 @@ fn message_hash(msg: &Message) -> [u8; 32] {
 /// Generates a `SendKey` identity from a message and its source/destination.
 fn send_key(from: NodeId, to: NodeId, msg: &Message) -> SendKey {
     SendKey {
-        from,
-        to,
-        hash: message_hash(msg),
-    }
-}
-
-/// Generates a `DeliveryToken` identifying a specific message instance for drop/dup matching.
-fn delivery_token(from: NodeId, to: NodeId, msg: &Message) -> DeliveryToken {
-    DeliveryToken {
         from,
         to,
         hash: message_hash(msg),
@@ -211,10 +227,7 @@ fn queue_pop<K: Copy + Ord>(map: &mut BTreeMap<K, VecDeque<u64>>, key: K) -> Opt
 
 /// Removes a specific delivery token from a list, returning true if it was found and removed.
 fn take_token(tokens: &mut Vec<DeliveryToken>, token: DeliveryToken) -> bool {
-    if let Some(i) = tokens
-        .iter()
-        .position(|t| t.from == token.from && t.to == token.to && t.hash == token.hash)
-    {
+    if let Some(i) = tokens.iter().position(|t| *t == token) {
         tokens.remove(i);
         true
     } else {
@@ -251,6 +264,10 @@ pub struct Cluster {
     torn_applied: bool,
     policy: DrainPolicy,
     observed: ObservedSchedule,
+    /// Sends so far per content, for `DeliveryToken::nth`.
+    send_seen: BTreeMap<SendKey, u32>,
+    /// Set for the fault-free period after `max_ns`.
+    quiet: bool,
 }
 
 impl Cluster {
@@ -285,13 +302,16 @@ impl Cluster {
             torn_applied: false,
             policy: DrainPolicy::Swarm,
             observed: ObservedSchedule::default(),
+            send_seen: BTreeMap::new(),
+            quiet: false,
             cfg,
         };
         for disk in &mut cluster.disks {
             disk.fsync_ok_but_not_durable = cluster.cfg.fsync_ok_but_not_durable;
         }
         for i in 0..n {
-            cluster.nodes[i].set_reject_ok_ae(cluster.cfg.buggify_reject_ok_ae);
+            let nack = cluster.rejects(i);
+            cluster.nodes[i].set_reject_ok_ae(nack);
         }
         cluster
     }
@@ -420,7 +440,12 @@ impl Cluster {
         let Some(t) = self.sched.peek_time() else {
             return false;
         };
-        if t.0 > self.cfg.max_ns {
+        let end = if self.quiet {
+            self.cfg.max_ns.saturating_add(self.cfg.quiet_ns)
+        } else {
+            self.cfg.max_ns
+        };
+        if t.0 > end {
             return false;
         }
         let Some((time, seq, event)) = self.sched.pop() else {
@@ -440,6 +465,14 @@ impl Cluster {
         if self.idx(node).is_some() {
             self.sched
                 .enqueue(self.sched.now(), WorldEvent::FailNextFsync { node });
+        }
+    }
+
+    /// Enqueues a simulated failure for the next append operation on a given node.
+    pub fn fail_next_append(&mut self, node: NodeId) {
+        if self.idx(node).is_some() {
+            self.sched
+                .enqueue(self.sched.now(), WorldEvent::FailNextAppend { node });
         }
     }
 
@@ -591,7 +624,92 @@ impl Cluster {
     /// behind heartbeats still fire.
     pub fn drain_horizon(&mut self) {
         while self.step_once() {}
+        if self.cfg.quiet_ns > 0 && self.check_fail.is_none() {
+            self.run_quiet_period();
+        }
         self.finish_checks();
+    }
+
+    /// Stops every fault, brings every node back, waits for a leader, then reads every key the
+    /// run touched. Each read goes through the log, so an answer proves the cluster still
+    /// commits, and its value shows whether an acknowledged write was lost.
+    fn run_quiet_period(&mut self) {
+        self.quiet = true;
+        let start = Timestamp(self.cfg.max_ns);
+        for i in 0..self.nodes.len() {
+            self.disks[i].fail_next_fsync = false;
+            self.disks[i].fail_next_append = false;
+            self.nodes[i].set_reject_ok_ae(false);
+        }
+        for a in 0..self.cfg.n {
+            for b in (a + 1)..self.cfg.n {
+                self.sched.enqueue(
+                    start,
+                    WorldEvent::Partition {
+                        from: NodeId(a),
+                        to: NodeId(b),
+                        connected: true,
+                        asymmetric: false,
+                    },
+                );
+            }
+            if !self.is_up(NodeId(a)) {
+                self.sched
+                    .enqueue(start, WorldEvent::Recover { node: NodeId(a) });
+            }
+        }
+        let keys = self.history.keys();
+        let read_at = Timestamp(start.0.saturating_add(self.cfg.quiet_ns / 6 * 5));
+        for (i, key) in keys.iter().enumerate() {
+            self.sched.enqueue(
+                read_at,
+                WorldEvent::ClientToLeader {
+                    fallback: NodeId(0),
+                    req: ClientReq {
+                        client: QUIET_CLIENT,
+                        request: RequestId(i as u64),
+                        cmd: Cmd::Get { key: key.clone() },
+                    },
+                },
+            );
+        }
+        while self.step_once() {}
+        for (i, key) in keys.iter().enumerate() {
+            if !self.history.answered(QUIET_CLIENT, RequestId(i as u64)) {
+                self.note_check(Err(CheckFail::new(
+                    CheckName::Liveness,
+                    format!(
+                        "all nodes up and connected for {} ns, but a read of {:?} was not answered",
+                        self.cfg.quiet_ns,
+                        String::from_utf8_lossy(key)
+                    ),
+                )));
+            }
+        }
+    }
+
+    /// Whether node `i` is configured to nack matching AppendEntries.
+    fn rejects(&self, i: usize) -> bool {
+        !self.quiet && self.cfg.buggify_reject_ok_ae >> i & 1 == 1
+    }
+
+    /// The live leader with the highest term. A deposed leader may not know it yet.
+    fn current_leader(&self) -> Option<NodeId> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, n)| self.alive[*i] && n.role() == Role::Leader)
+            .max_by_key(|(_, n)| n.current_term())
+            .map(|(_, n)| n.id())
+    }
+
+    /// Upper bound for a random delay: `max`, or almost nothing in the quiet period.
+    fn delay_cap(&self, max: u64) -> u64 {
+        if self.quiet {
+            max.min(QUIET_DELAY_NS)
+        } else {
+            max
+        }
     }
 
     /// Checks if any node in the cluster is currently an alive Leader.
@@ -607,13 +725,15 @@ impl Cluster {
         matches!(self.policy, DrainPolicy::Schedule { .. })
     }
 
-    /// Retrieves the default election timeout delay based on buggify configuration.
-    fn election_default(&self) -> u64 {
-        if self.cfg.buggify_election_edge_max {
+    /// Election timeout for a schedule replay with no recorded value. Staggered by node: equal
+    /// timeouts would split every vote forever.
+    fn election_default(&self, node: NodeId) -> u64 {
+        let base = if self.cfg.buggify_election_edge_max {
             self.cfg.election_max_ns
         } else {
             self.cfg.election_min_ns
-        }
+        };
+        base.saturating_add(u64::from(node.0).saturating_mul(ELECTION_STAGGER_NS))
     }
 
     /// Computes a random jitter delay to add to timer expirations (unless replaying a schedule).
@@ -624,7 +744,8 @@ impl Cluster {
         if self.cfg.jitter_max_ns == 0 {
             0
         } else {
-            self.rng.delay_ns(0, self.cfg.jitter_max_ns)
+            let max = self.delay_cap(self.cfg.jitter_max_ns);
+            self.rng.delay_ns(0, max)
         }
     }
 
@@ -673,7 +794,7 @@ impl Cluster {
     /// Resolves the election timeout delay using the active policy (schedule or RNG).
     fn election_delay(&mut self, node: NodeId, life: u64) -> u64 {
         let key = (node.0, life);
-        let fallback = self.election_default();
+        let fallback = self.election_default(node);
         match &mut self.policy {
             DrainPolicy::Schedule {
                 bind_delays, book, ..
@@ -685,7 +806,7 @@ impl Cluster {
                 }
             }
             DrainPolicy::Swarm => {
-                let dur = if self.cfg.buggify_election_edge_max {
+                let dur = if self.cfg.buggify_election_edge_max && !self.quiet {
                     self.cfg.election_max_ns
                 } else {
                     self.rng
@@ -737,10 +858,10 @@ impl Cluster {
                 }
             }
             DrainPolicy::Swarm => {
-                let mut delay = self
-                    .rng
-                    .delay_ns(self.cfg.io_delay_min_ns, self.cfg.io_delay_max_ns);
-                if matches!(op, IoOp::Fsync) && self.cfg.buggify_slow_fsync {
+                let min = self.delay_cap(self.cfg.io_delay_min_ns);
+                let max = self.delay_cap(self.cfg.io_delay_max_ns);
+                let mut delay = self.rng.delay_ns(min, max);
+                if matches!(op, IoOp::Fsync) && self.cfg.buggify_slow_fsync && !self.quiet {
                     delay = delay.saturating_add(self.cfg.buggify_fsync_extra_ns);
                 }
                 let total = delay.saturating_add(self.jitter());
@@ -765,7 +886,8 @@ impl Cluster {
     /// Re-initializes a node object in the internal nodes array (e.g., during recovery).
     fn reset_node(&mut self, i: usize, id: NodeId) {
         self.nodes[i] = make_node(id, self.cfg.n);
-        self.nodes[i].set_reject_ok_ae(self.cfg.buggify_reject_ok_ae);
+        let nack = self.rejects(i);
+        self.nodes[i].set_reject_ok_ae(nack);
         self.nodes[i].set_mutant(self.mutants[i]);
     }
 
@@ -827,8 +949,10 @@ impl Cluster {
         let Some(i) = self.idx(from) else {
             return;
         };
-        let durable = self.nodes[i].durable();
-        let r = self.checker.observe_send(from, to, msg, durable);
+        let mem = self.nodes[i].log().entries();
+        let r = self
+            .checker
+            .observe_send(from, to, msg, mem, &self.disks[i]);
         self.note_check(r);
     }
 
@@ -845,6 +969,7 @@ impl Cluster {
                 nodes: &self.nodes,
                 alive: &self.alive,
                 life: &self.life,
+                disks: &self.disks,
             },
             engineering,
         );
@@ -873,6 +998,7 @@ impl Cluster {
                     nodes: &self.nodes,
                     alive: &self.alive,
                     life: &self.life,
+                    disks: &self.disks,
                 },
                 majority,
             );
@@ -906,6 +1032,19 @@ impl Cluster {
                 reason,
             },
         );
+    }
+
+    /// Identifies this send among all sends with the same content.
+    fn next_token(&mut self, key: SendKey) -> DeliveryToken {
+        let seen = self.send_seen.entry(key).or_insert(0);
+        let nth = *seen;
+        *seen = seen.saturating_add(1);
+        DeliveryToken {
+            from: key.from,
+            to: key.to,
+            hash: key.hash,
+            nth,
+        }
     }
 
     /// Claims a pre-recorded drop event from a replay schedule, if applicable.
@@ -950,12 +1089,12 @@ impl Cluster {
     fn dispatch_send_schedule(&mut self, from: NodeId, to: NodeId, msg: Message) {
         let now = self.sched.now();
         let key = send_key(from, to, &msg);
-        let token = delivery_token(from, to, &msg);
+        let token = self.next_token(key);
         let targeted = self
             .drop_rules
             .iter()
             .any(|rule| rule.matches(from, to, &msg));
-        let min_delay = self.cfg.net_delay_min_ns;
+        let min_delay = self.cfg.net_delay_min_ns.max(SCHEDULE_MIN_SEND_NS);
         let bind = matches!(
             self.policy,
             DrainPolicy::Schedule {
@@ -964,7 +1103,8 @@ impl Cluster {
             }
         );
         let loss = targeted || self.take_schedule_drop(token);
-        let delay = if loss {
+        // The swarm records no delay for a lost or partitioned send, so do not consume one.
+        let delay = if loss || !self.net.connected(from, to) {
             0
         } else {
             self.pop_send_delay(key, bind, min_delay)
@@ -999,16 +1139,17 @@ impl Cluster {
     fn dispatch_send_swarm(&mut self, from: NodeId, to: NodeId, msg: Message) {
         let now = self.sched.now();
         let key = send_key(from, to, &msg);
-        let token = delivery_token(from, to, &msg);
+        let token = self.next_token(key);
         let targeted = self
             .drop_rules
             .iter()
             .any(|rule| rule.matches(from, to, &msg));
-        let rolled_loss = !targeted && self.cfg.drop_ppm != 0 && self.rng.bool(self.cfg.drop_ppm);
+        let rolled_loss =
+            !targeted && !self.quiet && self.cfg.drop_ppm != 0 && self.rng.bool(self.cfg.drop_ppm);
         let loss = targeted || rolled_loss;
-        let delay = self
-            .rng
-            .delay_ns(self.cfg.net_delay_min_ns, self.cfg.net_delay_max_ns);
+        let min = self.delay_cap(self.cfg.net_delay_min_ns);
+        let max = self.delay_cap(self.cfg.net_delay_max_ns);
+        let delay = self.rng.delay_ns(min, max);
         match self.net.send(from, to, msg.clone(), now, delay, loss) {
             SendOutcome::Deliver(d) => {
                 let jit = self.jitter();
@@ -1027,12 +1168,10 @@ impl Cluster {
                         msg: d.msg,
                     },
                 );
-                if self.cfg.dup_ppm != 0 && self.rng.bool(self.cfg.dup_ppm) {
+                if !self.quiet && self.cfg.dup_ppm != 0 && self.rng.bool(self.cfg.dup_ppm) {
                     self.dup_sends = self.dup_sends.saturating_add(1);
                     self.observed.dups.push(token);
-                    let delay2 = self
-                        .rng
-                        .delay_ns(self.cfg.net_delay_min_ns, self.cfg.net_delay_max_ns);
+                    let delay2 = self.rng.delay_ns(min, max);
                     let jit2 = self.jitter();
                     queue_push(
                         &mut self.observed.book.send_delay,
@@ -1079,8 +1218,16 @@ impl Cluster {
     fn resolve_torn_extra(&mut self, node: NodeId, specified: Option<u64>) -> u64 {
         let extra = if let Some(extra) = specified {
             extra
-        } else if self.on_schedule() {
-            0
+        } else if let DrainPolicy::Schedule {
+            bind_delays, book, ..
+        } = &self.policy
+        {
+            let key = (self.sched.now().0, node.0);
+            if *bind_delays {
+                book.torn.get(&key).copied().unwrap_or(0)
+            } else {
+                0
+            }
         } else {
             let Some(i) = self.idx(node) else {
                 return 0;
@@ -1134,6 +1281,13 @@ impl Cluster {
 
     /// Processes a single `WorldEvent`, updating global state and optionally stepping the target node.
     fn apply_world(&mut self, time: Timestamp, seq: u64, event: WorldEvent) {
+        let event = match event {
+            WorldEvent::ClientToLeader { fallback, req } => WorldEvent::ClientInject {
+                node: self.current_leader().unwrap_or(fallback),
+                req,
+            },
+            other => other,
+        };
         if self.is_ghost(&event) {
             self.dismiss_ghost(&event);
             return;
@@ -1141,7 +1295,7 @@ impl Cluster {
         let event = match event {
             WorldEvent::Crash { node, torn_extra } => {
                 let torn = self.resolve_torn_extra(node, torn_extra);
-                self.observed.crash_torn.insert((time.0, node.0), torn);
+                self.observed.book.torn.insert((time.0, node.0), torn);
                 WorldEvent::Crash {
                     node,
                     torn_extra: Some(torn),
@@ -1215,10 +1369,16 @@ impl Cluster {
                 self.reset_node(i, node);
                 self.step_node(node, Event::Recover { durable });
             }
-            WorldEvent::Dropped { .. } => {}
+            // `ClientToLeader` became `ClientInject` above.
+            WorldEvent::Dropped { .. } | WorldEvent::ClientToLeader { .. } => {}
             WorldEvent::FailNextFsync { node } => {
                 if let Some(i) = self.idx(node) {
                     self.disks[i].fail_next_fsync = true;
+                }
+            }
+            WorldEvent::FailNextAppend { node } => {
+                if let Some(i) = self.idx(node) {
+                    self.disks[i].fail_next_append = true;
                 }
             }
         }
@@ -1233,6 +1393,19 @@ impl Cluster {
         let effects = self.nodes[i].step(event);
         self.interpret(node, effects);
         self.note_role(node);
+    }
+
+    /// A halted node is a crashed process that a supervisor restarts.
+    fn restart_halted(&mut self, node: NodeId, now: Timestamp) {
+        self.sched.enqueue(
+            now,
+            WorldEvent::Crash {
+                node,
+                torn_extra: None,
+            },
+        );
+        let up = Timestamp(now.0.saturating_add(self.cfg.election_max_ns));
+        self.sched.enqueue(up, WorldEvent::Recover { node });
     }
 
     /// Evaluates and enqueues the `Effect`s produced by a node in response to an event.
@@ -1275,6 +1448,7 @@ impl Cluster {
                     self.note_check(r);
                     self.replies.push((to, resp));
                 }
+                Effect::Halt => self.restart_halted(from, now),
             }
         }
     }
@@ -1451,7 +1625,7 @@ mod tests {
     }
 
     #[test]
-    fn fsync_err_then_covering_get_matches_recover() {
+    fn fsync_err_stops_the_node_and_recover_drops_the_unsynced_put() {
         let mut node = solo_node();
         let mut disk = SimDisk::new();
         become_leader(&mut node, &mut disk);
@@ -1464,34 +1638,23 @@ mod tests {
                 ClientResp::Err(chronos_protocol::ClientError::Io)
             )]
         );
-        let get_replies = drive(&mut node, &mut disk, get());
-        assert_eq!(
-            get_replies,
-            vec![(
-                ClientId(1),
-                ClientResp::Ok {
-                    value: b"v".to_vec()
-                }
-            )]
-        );
-        let mut restarted = solo_node();
-        let durable = disk.durable_prefix().to_vec();
-        drive(&mut restarted, &mut disk, Event::Recover { durable });
+        assert!(drive(&mut node, &mut disk, get()).is_empty());
+
+        disk.crash();
+        let durable = disk.recover_scan();
+        drive(&mut node, &mut disk, Event::Recover { durable });
         drive(
-            &mut restarted,
+            &mut node,
             &mut disk,
             Event::TimerFired {
                 timer: TIMER_ELECTION,
             },
         );
-        let after = drive(&mut restarted, &mut disk, get_req(3));
         assert_eq!(
-            after,
+            drive(&mut node, &mut disk, get_req(3)),
             vec![(
                 ClientId(1),
-                ClientResp::Ok {
-                    value: b"v".to_vec()
-                }
+                ClientResp::Err(chronos_protocol::ClientError::NotFound)
             )]
         );
     }
@@ -1869,7 +2032,12 @@ mod tests {
         swarm.drain();
         swarm.inject_send(NodeId(0), NodeId(1), Message::Ping);
         swarm.drain();
-        let ping = delivery_token(NodeId(0), NodeId(1), &Message::Ping);
+        let ping = DeliveryToken {
+            from: NodeId(0),
+            to: NodeId(1),
+            hash: message_hash(&Message::Ping),
+            nth: 0,
+        };
         let token = swarm
             .observed()
             .drops

@@ -4,38 +4,46 @@
 
 [![CI](https://github.com/sahilahmed21/Chronos/actions/workflows/ci.yml/badge.svg)](https://github.com/sahilahmed21/Chronos/actions/workflows/ci.yml)
 
+## Real bugs found
+
+A review on 2026-12-22 found seven protocol bugs. All are fixed, each has a regression test in [`crates/chronos-protocol/tests/audit.rs`](crates/chronos-protocol/tests/audit.rs), and the first five below are now mutants.
+
+| Bug | Effect |
+|---|---|
+| Cutting the log did not lower the durable position | A follower acked entries before they were on disk; a leader could commit what one of three disks held |
+| An ack earned in an old term was sent with the current term | A leader could commit an entry only it had |
+| A client waiting on an overwritten entry stayed matched to its index | `Put k=b` was answered `Ok a`, or its retries were ignored forever |
+| A node acked in a term it had not saved | After a crash it could obey an older leader and overwrite acked entries |
+| A node carried on after a failed disk write | Two nodes applied different values at the same index |
+| A message could claim 4 billion entries | 29 bytes asked for 309 GB of memory |
+
+(The third row is two bugs with one cause.) They were missed because the durability checks asked the node what it had saved instead of reading its disk ([ADR-0004](docs/adr/0004-disk-truth-oracle.md)), and because the simulator never failed an append ([ADR-0003](docs/adr/0003-fail-stop-disk.md)). The nightly did catch the third row: of 289 failing seeds in 40 red nightlies, 31 were that bug and 258 were false alarms from a checker that ignored successful retries.
+
 ## Oracle detection power
 
-Six deliberate protocol bugs ("mutants") are compiled in only with the `mutants` feature ([ADR-0002](docs/adr/0002-feature-gated-mutants.md)). Each was run through the swarm with the bug active on every node (`chronos-sim --mutant <name> --seeds N`, release build, WSL2 Ubuntu, 2026-11-10, `--start 0`). The unmutated code stays clean over the same seeds (the 1000-seed CI swarm, plus the test `clean_swarm_stays_clean_with_the_feature_compiled_in`).
+Eleven deliberate protocol bugs ("mutants") are compiled in only with the `mutants` feature ([ADR-0002](docs/adr/0002-feature-gated-mutants.md)). Each ran through the swarm with the bug active on every node (`chronos-sim --mutant <name> --seeds 100000 --start 0`, release build, Linux, 2026-12-22). The unmutated code was clean over the same seeds.
 
-| Mutant | Bug | Seeds run | Detected | First seed | Check that fired |
-|---|---|---|---|---|---|
-| `skip-vote-persist` | vote sent/granted before term+votedFor fsync | 2,000 | 2,000 | 0 | PersistBeforeSend |
-| `ack-before-fsync` | follower acks AppendEntries before fsync | 2,000 | 1,580 | 0 | PersistBeforeAck |
-| `commit-old-term` | leader commits old-term entries by counting replicas (Figure 8) | 100,000 | 185 | 227 | CurrentTermCommit, Linearizability |
-| `get-from-memory` | leader serves Get from memory, not the log | 100,000 | 59 | 148 | Linearizability |
-| `no-leader-noop` | new leader skips the current-term no-op | 100,000 | 12 | 5,287 | Linearizability |
-| `drop-idempotency` | state machine ignores the idempotency table | 100,000 | 9 | 28,061 | Linearizability |
-
-**Why the nightly runs 100,000 rotating seeds.** The nightly used to run seeds 1..1000 (`--start 1`), the same seeds every night. Run against each mutant, that range detects `skip-vote-persist` on 1000/1000 seeds, `ack-before-fsync` on 789, `commit-old-term` on 4 (first seed 227), `get-from-memory` on exactly 1 (seed 148), and `no-leader-noop` and `drop-idempotency` on none. So it caught four of six, two of them only by luck of the range, missed two, and could never find anything new. On a fresh 1,000 seeds, the chance of at least one hit is about 84% for `commit-old-term`, 45% for `get-from-memory`, 11% for `no-leader-noop` and 9% for `drop-idempotency` (from the rates above). The nightly now runs 100,000 seeds starting at `run_number * 100000`, so each night covers new seeds, and it logs the start seed (job log and step summary) so any failure reproduces. A 100,000-seed run with `--coverage` took 3 min 9 s locally; GitHub runner time is untested. The pinned first-detection seeds are regression tests (`crates/chronos-sim/tests/mutants.rs`). Measured throughput is about 2 ms per seed (20,000 seeds in 40.6 s).
-
-### Does a bigger workload catch the rare four sooner?
-
-No. Detections per 100,000 seeds (first seed in parentheses), one factor changed at a time, defaults otherwise (8 to 32 ops, two keys, 2 s calm / 5 s brutal horizon). Flags: `--ops`, `--keys`, `--horizon-ms` with `--mutant`.
-
-| Workload | commit-old-term | get-from-memory | no-leader-noop | drop-idempotency |
+| Mutant | Bug | Detected per 100,000 | First seed | Check that fired |
 |---|---|---|---|---|
-| default | 185 (227) | 59 (148) | 12 (5,287) | 9 (28,061) |
-| 20 ops | 168 (227) | 45 (148) | 12 (7,088) | 10 (6,167) |
-| 40 ops | 163 (532) | 105 (125) | 11 (2,964) | 5 (9,670) |
-| 1 key | 157 (532) | 93 (479) | 7 (5,430) | 5 (5,430) |
-| 4 keys | 183 (227) | 40 (148) | 10 (4,801) | 7 (4,801) |
-| 1 s horizon | 18 (8,361) | 5 (18,822) | 1 (63,111) | 3 (27,903) |
-| 2 s horizon | 57 (3,377) | 32 (1,580) | 6 (36,406) | 6 (36,406) |
-| 10 s horizon | 151 (818) | 38 (2,876) | 10 (4,534) | 7 (23,513) |
-| 40 ops, 1 key, 2 s | 57 (71) | 90 (218) | 9 (8,830) | 7 (17,068) |
+| `skip-vote-persist` | vote sent or granted before term and vote are synced | 100,000 | 0 | PersistBeforeSend |
+| `ack-before-fsync` | follower acks AppendEntries before fsync | 100,000 | 0 | PersistBeforeAck |
+| `ignore-io-error` * | a failed append or fsync is treated as a success | 43,102 | 0 | PersistBeforeSend, PersistBeforeAck, CommitNotDurable |
+| `restamp-old-ack` * | an ack from an old term is sent with the current term | 8,842 | 6 | PersistBeforeAck |
+| `drop-idempotency` | a retried request runs again | 7,656 | 44 | Linearizability |
+| `stale-durable-index` * | cutting the log does not lower the durable position | 3,317 | 33 | PersistBeforeAck, CommitNotDurable |
+| `get-from-memory` | leader serves Get from memory, not the log | 556 | 62 | Linearizability |
+| `commit-old-term` | leader commits old-term entries by counting replicas (Figure 8) | 377 | 66 | CurrentTermCommit |
+| `stale-waiters` * | a client waiting on an overwritten entry gets another's answer | 57 | 1,067 | Linearizability, Liveness |
+| `ack-unsaved-term` * | follower acks in a term it has not saved | **0** | none | none |
+| `no-leader-noop` | new leader skips the current-term no-op | **0** | none | none |
 
-Reading it: counts of 5 to 12 carry Poisson noise of roughly ±2 to ±4, so most cells match the default. Only `get-from-memory` moves clearly (105 at 40 ops, 93 at one key, about 1.6x to 1.8x). A short horizon is clearly worse, and nothing helps `no-leader-noop` or `drop-idempotency`. I did not test why: the likely limit is the fault timing needed (a leader change at the wrong moment), not the amount of client load. The default workload stays. What would help is more seeds: 100,000 seeds takes about 200 s and catches all four.
+\* A bug this repo really had.
+
+**The swarm misses two.** `ack-unsaved-term` needs two identical AppendEntries with nothing new in them to arrive while the new term is still being saved. The swarm never produced that, so only the scripted test `p12` in `audit.rs` covers it. `no-leader-noop` breaks no property checked here: reads go through the log, so the next request commits the older entries.
+
+Two rows in the previous version of this table were wrong. `no-leader-noop` (12) and `drop-idempotency` (9) were credited with failures that came from false alarms and from the bugs above. `drop-idempotency` could not be caught at all: a second lookup in the log still found the retried request. The mutant now skips both lookups, and the swarm now retries 25% of requests.
+
+**The nightly** runs 100,000 seeds starting at `run_number * 100000`, so each night covers new seeds. It logs the start seed, so any failure reproduces. The default swarm costs about 7 ms per seed on one core.
 
 ## Agent harness (scripted agents only)
 
@@ -63,7 +71,7 @@ Reading it: counts of 5 to 12 carry Poisson noise of roughly ±2 to ±4, so most
 
 Chronos treats correctness as a first-class product concern: the Raft + KV state machine never touches the wall clock, sockets, or filesystem directly. All I/O is expressed as `Effect`s interpreted by the runtime. The simulator explores schedules with a seeded PRNG, checks Raft safety and linearizability after every event, and dumps reproducible artifacts on failure.
 
-**Checked invariants:** Election Safety · Leader Append-Only · Log Matching · Leader Completeness · State Machine Safety · persist-before-send / persist-before-ack · client-history linearizability.
+**Checked invariants:** Election Safety · Leader Append-Only · Log Matching · Leader Completeness · State Machine Safety · persist-before-send / persist-before-ack (read from the simulated disk) · commits held by a majority of disks · client-history linearizability · progress once faults stop.
 
 **v1 includes:** deterministic DST harness, static-cluster Raft, Get/Put via the log, swarm fuzz, schedule minify, coverage reporting, planted persist regressions, Linux CI.
 
@@ -79,7 +87,7 @@ Design reference: [docs/02-architecture.md](docs/02-architecture.md).
 - **CI:** `ci / verify` on `main` runs format checks, `cargo test --workspace --release`, clippy (`-D warnings`), determinism gates, and a swarm batch — [workflow](https://github.com/sahilahmed21/Chronos/actions/workflows/ci.yml).
 - **Swarm at scale:** a **1000-seed** run with coverage completed successfully on GitHub Actions ([example run](https://github.com/sahilahmed21/Chronos/actions/runs/32767856965); log reports `# coverage runs=1000`).
 - **Harness proof:** skipping durable `votedFor` persist fails Election Safety; the unplanted control stays clean. The hook exists only in builds with `--features chronos-sim/mutants` ([ADR-0002](docs/adr/0002-feature-gated-mutants.md)); default builds panic if one is selected, and swarm/CLI minify never select one.
-- **Oracle hardening:** a Linearizability failure on seed 281 was traced to treating fsync `Io` errors as definite misses when the put may already have applied. The checker now treats `Io` as unknown. After the fix, seed 281 and the 1000-seed batch are clean.
+- **Oracle hardening:** a Linearizability failure on seed 281 was traced to treating fsync `Io` errors as definite misses when the put may already have applied. The checker now treats `Io` as unknown. A second fix treats retries of one request as attempts at one operation, so a `NotLeader` reply no longer hides a later success.
 
 
 ---
@@ -88,7 +96,8 @@ Design reference: [docs/02-architecture.md](docs/02-architecture.md).
 
 - Swarm workloads are small: at most 40 client ops per run (8 to 32 typical), two keys, a 5 s virtual horizon in brutal runs. The linearizability checker caps at 48 ops.
 - Coverage counts which fault types fired, not protocol states reached.
-- No real (unplanted) protocol bug has been found; the mutant table measures the oracles against known bugs only.
+- The mutant table measures the oracles against known bugs only. A clean swarm is not a proof.
+- WAL corruption inside the durable prefix is not detected: recovery stops at the first bad record.
 - Static membership, no snapshots, no ReadIndex; `chronos-node` is a single-process WAL demo.
 
 ---
@@ -184,7 +193,7 @@ CI runs **32** seeds (`--start 1`) on push/PR and **100,000** seeds on the night
 2. **`chronos-sim`** — single-threaded tickless scheduler (heap key `(time, global seq)`), seeded RNG, simulated net/disk, checkers, swarm, minify.
 3. **`chronos-node`** — interprets the same effects against a real append-only WAL (`[len][crc32][payload]`).
 
-Disk model: process-visible buffer vs durable watermark; torn writes only past the durable prefix; fsync-lie is modeled but off by default.
+Disk model: process-visible buffer vs durable watermark; torn writes only past the durable prefix; fsync-lie is modeled but off by default. The first disk error stops the disk and the node, which restarts from what is on disk.
 
 ---
 

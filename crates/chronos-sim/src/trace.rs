@@ -113,6 +113,13 @@ fn encode_world(time: Timestamp, seq: u64, event: &WorldEvent) -> Vec<u8> {
             put_u64_le(&mut buf, req.client.0);
             put_u64_le(&mut buf, req.request.0);
         }
+        // Resolved before it is traced; encoded only for direct callers.
+        WorldEvent::ClientToLeader { fallback, req } => {
+            buf.push(10);
+            buf.push(fallback.0);
+            put_u64_le(&mut buf, req.client.0);
+            put_u64_le(&mut buf, req.request.0);
+        }
         WorldEvent::Recover { node } => {
             buf.push(6);
             buf.push(node.0);
@@ -134,6 +141,10 @@ fn encode_world(time: Timestamp, seq: u64, event: &WorldEvent) -> Vec<u8> {
         }
         WorldEvent::FailNextFsync { node } => {
             buf.push(8);
+            buf.push(node.0);
+        }
+        WorldEvent::FailNextAppend { node } => {
+            buf.push(9);
             buf.push(node.0);
         }
     }

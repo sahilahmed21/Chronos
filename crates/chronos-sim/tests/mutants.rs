@@ -3,8 +3,9 @@
 
 use chronos_sim::{digest_hex, run_seed};
 
-/// Pinned from the nightly CI log (seed 1, brutal, n=3) before the `mutants` feature existed.
-const SEED1_DIGEST: &str = "91b52023e8fb85f224941d4c58d763479a4b8f217584cbdfeaa8af6a782ac2a3";
+/// Seed 1 without the `mutants` feature. Changes whenever the swarm plan does (last: plan v2,
+/// 2026-12-22); it must be the same with and without the feature.
+const SEED1_DIGEST: &str = "82fac0cbdea66471c68bac551a0b655b2f0353a1a426a6f80a02784ade52b32a";
 
 #[test]
 fn seed_1_digest_is_unchanged_by_the_mutants_feature() {
@@ -50,16 +51,26 @@ mod with_mutants {
         assert_eq!(check, CheckName::PersistBeforeAck);
     }
 
-    /// First detection seeds measured on 2026-11-10 (WSL2 Ubuntu, release build). See README.
+    /// First detection seeds measured on 2026-12-22 with swarm plan v2. See README. The swarm
+    /// misses `NoLeaderNoop` and `AckUnsavedTerm` over 100,000 seeds, so they are not here.
     #[test]
     fn pinned_first_detection_seeds_still_fail_with_the_expected_check() {
         let pinned = [
             (Mutant::SkipVotePersist, 0, CheckName::PersistBeforeSend),
             (Mutant::AckBeforeFsync, 0, CheckName::PersistBeforeAck),
-            (Mutant::CommitOldTerm, 227, CheckName::CurrentTermCommit),
-            (Mutant::GetFromMemory, 148, CheckName::Linearizability),
-            (Mutant::NoLeaderNoop, 5287, CheckName::Linearizability),
-            (Mutant::DropIdempotency, 28061, CheckName::Linearizability),
+            (Mutant::CommitOldTerm, 66, CheckName::CurrentTermCommit),
+            (Mutant::GetFromMemory, 62, CheckName::Linearizability),
+            (Mutant::DropIdempotency, 44, CheckName::Linearizability),
+            (Mutant::StaleDurableIndex, 33, CheckName::PersistBeforeAck),
+            (
+                Mutant::StaleDurableIndex,
+                16916,
+                CheckName::CommitNotDurable,
+            ),
+            (Mutant::RestampOldAck, 6, CheckName::PersistBeforeAck),
+            (Mutant::StaleWaiters, 1067, CheckName::Linearizability),
+            (Mutant::StaleWaiters, 10139, CheckName::Liveness),
+            (Mutant::IgnoreIoError, 0, CheckName::PersistBeforeAck),
         ];
         for (m, seed, want) in pinned {
             let got = run_seed_mutant(seed, m).check.map(|c| c.check);

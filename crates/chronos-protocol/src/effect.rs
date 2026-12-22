@@ -12,6 +12,8 @@ pub enum TimerKind {
     Heartbeat,
 }
 
+/// Contract for whoever performs these: apply them in submission order, and after the first
+/// failure fail every later one without applying it. Completions may arrive in any order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IoOp {
     Append { bytes: Vec<u8> },
@@ -54,4 +56,8 @@ pub enum Effect {
         request: RequestId,
         resp: ClientResp,
     },
+    /// The disk failed, so nothing this node believes about its disk can be trusted. Always the
+    /// last effect of a batch. The interpreter must drop outstanding I/O and restart the node
+    /// with `Event::Recover` from what is really on disk. Until then `step` ignores every event.
+    Halt,
 }

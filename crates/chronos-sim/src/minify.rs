@@ -44,6 +44,8 @@ pub enum Atom {
         orig: usize,
         t: Timestamp,
         node: NodeId,
+        /// Send to the leader of the moment; `node` is only the fallback.
+        to_leader: bool,
         req: ClientReq,
     },
     Recover {
@@ -52,6 +54,11 @@ pub enum Atom {
         node: NodeId,
     },
     FailNextFsync {
+        orig: usize,
+        t: Timestamp,
+        node: NodeId,
+    },
+    FailNextAppend {
         orig: usize,
         t: Timestamp,
         node: NodeId,
@@ -83,6 +90,8 @@ pub struct MinResult {
     pub extras_after: usize,
     pub rounds: u32,
     pub capped: bool,
+    /// Delay source the shrunk schedule needs to reproduce.
+    pub bind: DelayBind,
     pub atoms: Vec<Atom>,
     pub extras: Vec<(Timestamp, WorldEvent)>,
 }
@@ -147,8 +156,16 @@ fn minify_job(job: MinifyJob) -> MinifyOutcome {
         return MinifyOutcome::HarnessMismatch;
     }
     let mut rounds = 0u32;
-    let (min_atoms, capped) = delta_debug(&job, atoms.clone(), target, &mut rounds);
-    if min_atoms != atoms && !schedule_fails(&job, &min_atoms, None, DelayBind::Defaults, target) {
+    // Default delays first: that result replays from its atoms alone. A failure that needs
+    // particular timing does not shrink that way, so fall back to the recorded delays.
+    let mut bind = DelayBind::Defaults;
+    let (mut min_atoms, mut capped) =
+        delta_debug(&job, atoms.clone(), None, bind, target, &mut rounds);
+    if min_atoms == atoms {
+        bind = DelayBind::Recorded;
+        (min_atoms, capped) = delta_debug(&job, atoms, Some(&book), bind, target, &mut rounds);
+    }
+    if !schedule_fails(&job, &min_atoms, Some(&book), bind, target) {
         return MinifyOutcome::HarnessMismatch;
     }
     let extras = atoms_to_extras(&min_atoms);
@@ -161,6 +178,7 @@ fn minify_job(job: MinifyJob) -> MinifyOutcome {
         extras_after: extras.len(),
         rounds,
         capped,
+        bind,
         extras,
         atoms: min_atoms,
     })
@@ -180,6 +198,9 @@ pub fn format_min_schedule(result: &MinResult) -> String {
     );
     if result.capped {
         s.push_str("# capped 1\n");
+    }
+    if result.bind == DelayBind::Recorded {
+        s.push_str("# delays recorded (replay with --minify --seed)\n");
     }
     for atom in &result.atoms {
         s.push_str(&format_atom(atom));
@@ -267,15 +288,23 @@ pub fn atoms_to_extras(atoms: &[Atom]) -> Vec<(Timestamp, WorldEvent)> {
                     },
                 ));
             }
-            Atom::Client { orig, t, node, req } => {
-                stamped.push((
-                    t.0,
-                    *orig,
-                    WorldEvent::ClientInject {
-                        node: *node,
-                        req: req.clone(),
-                    },
-                ));
+            Atom::Client {
+                orig,
+                t,
+                node,
+                to_leader,
+                req,
+            } => {
+                let (node, req) = (*node, req.clone());
+                let event = if *to_leader {
+                    WorldEvent::ClientToLeader {
+                        fallback: node,
+                        req,
+                    }
+                } else {
+                    WorldEvent::ClientInject { node, req }
+                };
+                stamped.push((t.0, *orig, event));
             }
             Atom::Recover { orig, t, node } => {
                 stamped.push((t.0, *orig, WorldEvent::Recover { node: *node }));
@@ -283,10 +312,14 @@ pub fn atoms_to_extras(atoms: &[Atom]) -> Vec<(Timestamp, WorldEvent)> {
             Atom::FailNextFsync { orig, t, node } => {
                 stamped.push((t.0, *orig, WorldEvent::FailNextFsync { node: *node }));
             }
+            Atom::FailNextAppend { orig, t, node } => {
+                stamped.push((t.0, *orig, WorldEvent::FailNextAppend { node: *node }));
+            }
             Atom::Drop(_) | Atom::Dup(_) => {}
         }
     }
-    stamped.sort_by_key(|(t, orig, _)| (*t, *orig));
+    // Plan order, so replay enqueues with the same `seq` numbers and breaks ties the same way.
+    stamped.sort_by_key(|(_, orig, _)| *orig);
     stamped
         .into_iter()
         .map(|(t, _, ev)| (Timestamp(t), ev))
@@ -308,7 +341,8 @@ pub(crate) fn atomize(
             WorldEvent::Crash { node, torn_extra } => {
                 used[i] = true;
                 let torn = observed
-                    .crash_torn
+                    .book
+                    .torn
                     .get(&(extras[i].0 .0, node.0))
                     .copied()
                     .or(*torn_extra)
@@ -388,6 +422,16 @@ pub(crate) fn atomize(
                     orig: i,
                     t: *t,
                     node: *node,
+                    to_leader: false,
+                    req: req.clone(),
+                });
+            }
+            WorldEvent::ClientToLeader { fallback, req } => {
+                atoms.push(Atom::Client {
+                    orig: i,
+                    t: *t,
+                    node: *fallback,
+                    to_leader: true,
                     req: req.clone(),
                 });
             }
@@ -400,6 +444,13 @@ pub(crate) fn atomize(
             }
             WorldEvent::FailNextFsync { node } => {
                 atoms.push(Atom::FailNextFsync {
+                    orig: i,
+                    t: *t,
+                    node: *node,
+                });
+            }
+            WorldEvent::FailNextAppend { node } => {
+                atoms.push(Atom::FailNextAppend {
                     orig: i,
                     t: *t,
                     node: *node,
@@ -484,9 +535,16 @@ fn format_atom(atom: &Atom) -> String {
             to.0,
             u8::from(*asymmetric)
         ),
-        Atom::Client { t, node, req, .. } => {
+        Atom::Client {
+            t,
+            node,
+            to_leader,
+            req,
+            ..
+        } => {
+            let target = if *to_leader { "leader_or" } else { "node" };
             format!(
-                "t={} Client node={} client={} req={}",
+                "t={} Client {target}={} client={} req={}",
                 t.0, node.0, req.client.0, req.request.0
             )
         }
@@ -494,17 +552,22 @@ fn format_atom(atom: &Atom) -> String {
         Atom::FailNextFsync { t, node, .. } => {
             format!("t={} FailNextFsync node={}", t.0, node.0)
         }
+        Atom::FailNextAppend { t, node, .. } => {
+            format!("t={} FailNextAppend node={}", t.0, node.0)
+        }
         Atom::Drop(tok) => format!(
-            "drop from={} to={} hash={}",
+            "drop from={} to={} hash={} nth={}",
             tok.from.0,
             tok.to.0,
-            digest_hex(&tok.hash)
+            digest_hex(&tok.hash),
+            tok.nth
         ),
         Atom::Dup(tok) => format!(
-            "dup from={} to={} hash={}",
+            "dup from={} to={} hash={} nth={}",
             tok.from.0,
             tok.to.0,
-            digest_hex(&tok.hash)
+            digest_hex(&tok.hash),
+            tok.nth
         ),
     }
 }
@@ -513,11 +576,13 @@ fn format_atom(atom: &Atom) -> String {
 fn delta_debug(
     job: &MinifyJob,
     atoms: Vec<Atom>,
+    book: Option<&ReplayBook>,
+    bind: DelayBind,
     target: CheckName,
     rounds: &mut u32,
 ) -> (Vec<Atom>, bool) {
     delta_debug_with(atoms, MAX_CANDIDATE_DRAINS, rounds, |cand| {
-        schedule_fails(job, cand, None, DelayBind::Defaults, target)
+        schedule_fails(job, cand, book, bind, target)
     })
 }
 
@@ -689,6 +754,7 @@ mod tests {
             from: NodeId(0),
             to: NodeId(1),
             hash: [n; 32],
+            nth: 0,
         }
     }
 
@@ -706,7 +772,7 @@ mod tests {
             junk_client(200, 1),
         ];
         let mut observed = ObservedSchedule::default();
-        observed.crash_torn.insert((50, 0), 3);
+        observed.book.torn.insert((50, 0), 3);
         let atoms = atomize(&extras, &observed);
         assert_eq!(atoms.len(), 2);
         match &atoms[0] {
@@ -797,6 +863,7 @@ mod tests {
             extras_after: 0,
             rounds: 5,
             capped: false,
+            bind: DelayBind::Defaults,
             atoms: vec![Atom::Drop(token(0xab))],
             extras: Vec::new(),
         };
@@ -895,6 +962,7 @@ mod tests {
                 orig: 0,
                 t: Timestamp(1),
                 node: NodeId(0),
+                to_leader: false,
                 req: ClientReq {
                     client: ClientId(1),
                     request: RequestId(1),
@@ -906,6 +974,7 @@ mod tests {
                 orig: 2,
                 t: Timestamp(3),
                 node: NodeId(0),
+                to_leader: false,
                 req: ClientReq {
                     client: ClientId(1),
                     request: RequestId(2),
@@ -997,6 +1066,28 @@ mod tests {
         );
     }
 
+    /// The recorded schedule must replay the run event for event, not only reach the same check.
+    #[test]
+    fn recorded_schedule_replays_the_exact_trace() {
+        for seed in 1..=200u64 {
+            let plan = swarm_plan(seed);
+            let swarm = drain_plan(seed, &plan.cfg, &plan.extras, &[]);
+            let atoms = atomize(&plan.extras, swarm.observed());
+            let job = MinifyJob {
+                input: MinifyInput {
+                    seed,
+                    profile: plan.profile,
+                    cfg: plan.cfg,
+                    extras: plan.extras,
+                },
+                skip_vote_persist: Vec::new(),
+            };
+            let book = &swarm.observed().book;
+            let report = run_schedule(&job, &atoms, Some(book), DelayBind::Recorded);
+            assert_eq!(report.digest, swarm.digest(), "seed {seed}");
+        }
+    }
+
     #[test]
     fn dropping_the_causal_atom_clears_the_oracle() {
         let causal = Atom::FailNextFsync {
@@ -1008,6 +1099,7 @@ mod tests {
             orig: 1,
             t: Timestamp(2),
             node: NodeId(0),
+            to_leader: false,
             req: ClientReq {
                 client: ClientId(1),
                 request: RequestId(1),

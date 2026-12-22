@@ -22,6 +22,10 @@ struct HistoryOp {
     invoke: Stamp,
     complete: Option<Stamp>,
     result: Option<ClientResp>,
+    /// Attempts sent but not answered yet. Any of them may still be applied.
+    open: u32,
+    /// Some attempt was answered `Io`, so it may still be applied.
+    maybe: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -35,9 +39,16 @@ impl History {
         Self::default()
     }
 
+    /// Records one attempt. Attempts with the same `(client, request)` are one operation that
+    /// starts at the first attempt.
     pub fn invoke(&mut self, at: Timestamp, seq: u64, req: &ClientReq) {
         let key = (req.client, req.request);
-        if self.ops.contains_key(&key) {
+        if let Some(op) = self.ops.get_mut(&key) {
+            op.open = op.open.saturating_add(1);
+            if op.result.as_ref().is_some_and(is_definite_fail) {
+                op.complete = None;
+                op.result = None;
+            }
             return;
         }
         self.order.push(key);
@@ -48,12 +59,15 @@ impl History {
                 invoke: (at, seq),
                 complete: None,
                 result: None,
+                open: 1,
+                maybe: false,
             },
         );
     }
 
-    /// Complete the op keyed by `(client, request)`. Extra replies for the same
-    /// request are ignored. Unmatched Reply is a recorder error.
+    /// Record a reply to one attempt. The first success completes the operation. A definite
+    /// failure completes it only when no other attempt can still be applied. `Io` means
+    /// "unknown", so it leaves the operation incomplete. Unmatched Reply is a recorder error.
     pub fn complete(
         &mut self,
         at: Timestamp,
@@ -69,12 +83,38 @@ impl History {
                 format!("Reply for {client:?} {request:?} with no invoke"),
             ));
         };
+        op.open = op.open.saturating_sub(1);
         if op.complete.is_some() {
+            return Ok(());
+        }
+        if is_unknown(&resp) {
+            op.maybe = true;
+            return Ok(());
+        }
+        if is_definite_fail(&resp) && (op.open > 0 || op.maybe) {
             return Ok(());
         }
         op.complete = Some((at, seq));
         op.result = Some(resp);
         Ok(())
+    }
+
+    /// Every key any operation touched, in order.
+    pub fn keys(&self) -> BTreeSet<Vec<u8>> {
+        self.ops
+            .values()
+            .map(|op| match &op.cmd {
+                Cmd::Get { key } | Cmd::Put { key, .. } => key.clone(),
+            })
+            .collect()
+    }
+
+    /// Whether the operation went through the log and got its answer.
+    pub fn answered(&self, client: ClientId, request: RequestId) -> bool {
+        self.ops
+            .get(&(client, request))
+            .and_then(|op| op.result.as_ref())
+            .is_some_and(|resp| !is_definite_fail(resp))
     }
 
     pub fn linearizable(&self) -> Result<(), CheckFail> {
@@ -171,16 +211,6 @@ fn search(
         match ops[i].result.as_ref() {
             Some(resp) if is_definite_fail(resp) => {
                 if search(state, rest, ops, preds, cache) {
-                    return true;
-                }
-            }
-            Some(resp) if is_unknown(resp) => {
-                if search(state, rest, ops, preds, cache) {
-                    return true;
-                }
-                let mut next = state.clone();
-                spec_apply(&mut next, &ops[i].cmd);
-                if search(&next, rest, ops, preds, cache) {
                     return true;
                 }
             }
@@ -315,6 +345,82 @@ mod tests {
         .unwrap();
         assert!(h.ops[&(ClientId(1), RequestId(1))].complete.is_none());
         assert!(h.ops[&(ClientId(1), RequestId(2))].complete.is_some());
+    }
+
+    /// Replays `(request, is_put, reply)` steps in order; `None` is an attempt.
+    fn check_steps(steps: &[(u64, bool, Option<ClientResp>)]) -> Result<(), CheckFail> {
+        let mut h = History::new();
+        for (i, (r, put, reply)) in steps.iter().enumerate() {
+            let t = i as u64;
+            match reply {
+                None if *put => h.invoke(Timestamp(t), t, &put_req(*r, b"a")),
+                None => h.invoke(Timestamp(t), t, &get_req(1, *r)),
+                Some(resp) => {
+                    h.complete(Timestamp(t), t, ClientId(1), RequestId(*r), resp.clone())?
+                }
+            }
+        }
+        h.linearizable()
+    }
+
+    fn err(e: ClientError) -> Option<ClientResp> {
+        Some(ClientResp::Err(e))
+    }
+
+    #[test]
+    fn not_leader_then_successful_retry_is_one_successful_put() {
+        check_steps(&[
+            (1, true, None),
+            (1, true, err(ClientError::NotLeader)),
+            (1, true, None),
+            (1, true, Some(ok(b"a"))),
+            (2, false, None),
+            (2, false, Some(ok(b"a"))),
+        ])
+        .unwrap();
+    }
+
+    #[test]
+    fn io_then_retry_may_take_effect_late() {
+        check_steps(&[
+            (1, true, None),
+            (1, true, err(ClientError::Io)),
+            (2, false, None),
+            (2, false, err(ClientError::NotFound)),
+            (1, true, None),
+            (1, true, Some(ok(b"a"))),
+            (3, false, None),
+            (3, false, Some(ok(b"a"))),
+        ])
+        .unwrap();
+    }
+
+    /// The fix must not hide real losses: an acknowledged Put may not disappear.
+    #[test]
+    fn lost_write_after_a_successful_retry_is_still_caught() {
+        let e = check_steps(&[
+            (1, true, None),
+            (1, true, err(ClientError::NotLeader)),
+            (1, true, None),
+            (1, true, Some(ok(b"a"))),
+            (2, false, None),
+            (2, false, err(ClientError::NotFound)),
+        ])
+        .unwrap_err();
+        assert_eq!(e.check, CheckName::Linearizability);
+    }
+
+    /// Every attempt definitely failed, so the value must never be seen.
+    #[test]
+    fn value_from_a_put_that_only_failed_is_caught() {
+        let e = check_steps(&[
+            (1, true, None),
+            (1, true, err(ClientError::NotLeader)),
+            (2, false, None),
+            (2, false, Some(ok(b"a"))),
+        ])
+        .unwrap_err();
+        assert_eq!(e.check, CheckName::Linearizability);
     }
 
     #[test]

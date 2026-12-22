@@ -4,8 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::effect::{ClientResp, Effect, IoOp, TimerKind};
+use crate::effect::{ClientError, ClientResp, Effect, IoOp, TimerKind};
 use crate::raft::log::Log;
+use crate::raft::replication::reply_n;
 use crate::types::{ClientId, Index, IoId, NodeId, RequestId, Term, TimerId};
 use crate::wal::record::{encode_record, WalRecord};
 
@@ -24,22 +25,38 @@ pub enum Mutant {
     CommitOldTerm,
     /// Leader answers `Get` from memory without going through the log.
     GetFromMemory,
-    /// State machine ignores the idempotency table.
+    /// A retried request runs again: neither the idempotency table nor the log is searched for it.
     DropIdempotency,
     /// Follower acks `AppendEntries` before its fsync completes.
     AckBeforeFsync,
     /// New leader does not append the current-term no-op entry.
     NoLeaderNoop,
+    // The rest are bugs this repo really had, found on 2026-12-22 (`tests/audit.rs`).
+    /// Cutting the log does not lower the durable position, so new entries are acked unsynced.
+    StaleDurableIndex,
+    /// An ack earned in an old term is sent stamped with the current one.
+    RestampOldAck,
+    /// Clients waiting on a cut entry stay matched to its index and get the next entry's answer.
+    StaleWaiters,
+    /// Follower acks in a term that is not on disk yet.
+    AckUnsavedTerm,
+    /// The node treats a failed append or fsync as a success.
+    IgnoreIoError,
 }
 
 impl Mutant {
-    pub const ALL: [Mutant; 6] = [
+    pub const ALL: [Mutant; 11] = [
         Mutant::SkipVotePersist,
         Mutant::CommitOldTerm,
         Mutant::GetFromMemory,
         Mutant::DropIdempotency,
         Mutant::AckBeforeFsync,
         Mutant::NoLeaderNoop,
+        Mutant::StaleDurableIndex,
+        Mutant::RestampOldAck,
+        Mutant::StaleWaiters,
+        Mutant::AckUnsavedTerm,
+        Mutant::IgnoreIoError,
     ];
 
     pub fn name(self) -> &'static str {
@@ -50,6 +67,11 @@ impl Mutant {
             Mutant::DropIdempotency => "drop-idempotency",
             Mutant::AckBeforeFsync => "ack-before-fsync",
             Mutant::NoLeaderNoop => "no-leader-noop",
+            Mutant::StaleDurableIndex => "stale-durable-index",
+            Mutant::RestampOldAck => "restamp-old-ack",
+            Mutant::StaleWaiters => "stale-waiters",
+            Mutant::AckUnsavedTerm => "ack-unsaved-term",
+            Mutant::IgnoreIoError => "ignore-io-error",
         }
     }
 
@@ -87,19 +109,19 @@ pub(crate) struct AeAck {
     pub success: bool,
     pub match_index: Index,
     pub leader_commit: Index,
-    pub log_gen: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum IoKind {
-    AppendMeta { fsync_id: IoId },
-    AppendLog { from: Index, fsync_id: IoId },
+    Append,
     VoteFsync { work: VoteWork },
     LogFsync { ack: Option<AeAck> },
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct InFlight {
+    /// `Node::log_gen` at submit. If the log was cut since, the log part of `cookie` is void.
+    pub log_gen: u64,
     pub cookie: PersistCookie,
     pub kind: IoKind,
 }
@@ -116,7 +138,6 @@ pub(crate) struct Pending {
     pub index: Index,
     pub client: ClientId,
     pub request: RequestId,
-    pub replied: bool,
     pub extra_replies: u32,
 }
 
@@ -143,6 +164,8 @@ pub struct Node {
     pub(crate) pending: Vec<Pending>,
     /// Sim buggify: nack a matching AppendEntries. Default false. No RNG.
     pub(crate) reject_ok_ae: bool,
+    /// Set by `halt`. Cleared only by `Event::Recover`.
+    pub(crate) halted: bool,
     /// Deliberate bug, effective only with the `mutants` feature (ADR-0002).
     pub(crate) mutant: Option<Mutant>,
 }
@@ -174,6 +197,7 @@ impl Node {
             next_local: 0,
             pending: Vec::new(),
             reject_ok_ae: false,
+            halted: false,
             mutant: None,
         }
     }
@@ -313,6 +337,25 @@ impl Node {
         id == self.id || self.peers.contains(&id)
     }
 
+    /// Drops entries after `keep`, plus everything that described them: in-flight fsyncs (through
+    /// `log_gen`), the durable position, and clients waiting on a dropped entry. Those clients
+    /// get no reply. The outcome is unknown to them, so they retry with the same request id.
+    pub(crate) fn truncate_log(&mut self, keep: Index) -> bool {
+        if !self.log.truncate_after(keep) {
+            return false;
+        }
+        self.bump_log_gen();
+        if self.durable.last_index > keep && !self.is_mutant(Mutant::StaleDurableIndex) {
+            self.durable.last_index = keep;
+            self.durable.last_term = self.log.last_term();
+        }
+        self.match_index_self = self.match_index_self.min(keep);
+        if !self.is_mutant(Mutant::StaleWaiters) {
+            self.pending.retain(|p| p.index <= keep);
+        }
+        true
+    }
+
     /// Bumps the log generation counter, used to invalidate pending I/O acks.
     pub(crate) fn bump_log_gen(&mut self) {
         self.log_gen = self.log_gen.saturating_add(1);
@@ -331,7 +374,6 @@ impl Node {
             success,
             match_index,
             leader_commit,
-            log_gen: self.log_gen,
         }
     }
 
@@ -403,132 +445,99 @@ impl Node {
     }
 
     /// Persist Meta, optional Truncate, and/or log entries, then one Fsync.
-    /// Returns whether I/O was submitted. Encodes fully before submitting.
-    pub(crate) fn persist(&mut self, spec: PersistSpec, effects: &mut Vec<Effect>) -> bool {
-        let cookie = self.cookie();
-        let meta_bytes = if spec.meta {
-            match encode_record(&WalRecord::Meta {
+    /// Encodes fully before submitting.
+    pub(crate) fn persist(&mut self, spec: PersistSpec, effects: &mut Vec<Effect>) {
+        let Some((meta, tail)) = self.encode_spec(&spec) else {
+            // Unreachable: `fits_record` vets every entry before it enters the log. Submitting
+            // nothing is safe, because without an fsync the node never acks or votes.
+            debug_assert!(false, "accepted an entry that does not fit a WAL record");
+            return;
+        };
+        if meta.is_empty() && tail.is_empty() {
+            return;
+        }
+        // Meta stays a separate append so a torn tail can keep the term and lose the entries.
+        for bytes in [meta, tail] {
+            if !bytes.is_empty() {
+                self.submit(IoKind::Append, IoOp::Append { bytes }, effects);
+            }
+        }
+        self.submit(spec.fsync, IoOp::Fsync, effects);
+    }
+
+    /// Encodes the Meta record and the Truncate + Entry records of `spec`.
+    fn encode_spec(&self, spec: &PersistSpec) -> Option<(Vec<u8>, Vec<u8>)> {
+        let mut meta = Vec::new();
+        if spec.meta {
+            meta = encode_record(&WalRecord::Meta {
                 term: self.current_term,
                 voted_for: self.voted_for,
-            }) {
-                Some(bytes) => Some(bytes),
-                None => return false,
-            }
-        } else {
-            None
-        };
-
+            })?;
+        }
         let mut tail = Vec::new();
-        if let Some(idx) = spec.truncate_to {
-            let Some(bytes) = encode_record(&WalRecord::Truncate { index: idx }) else {
-                return false;
-            };
-            tail.extend_from_slice(&bytes);
+        if let Some(index) = spec.truncate_to {
+            tail.extend(encode_record(&WalRecord::Truncate { index })?);
         }
         if let Some(from) = spec.log_from {
-            let last = self.log.last_index().0;
-            for i in from.0..=last {
-                let Some(entry) = self.log.entry(Index(i)) else {
-                    continue;
-                };
-                let Some(rec) = encode_record(&WalRecord::Entry(entry.clone())) else {
-                    return false;
-                };
-                tail.extend_from_slice(&rec);
+            for i in from.0..=self.log.last_index().0 {
+                if let Some(entry) = self.log.entry(Index(i)) {
+                    tail.extend(encode_record(&WalRecord::Entry(entry.clone()))?);
+                }
             }
         }
-        if meta_bytes.is_none() && tail.is_empty() {
-            return false;
-        }
+        Some((meta, tail))
+    }
 
-        let log_from = spec
-            .log_from
-            .or_else(|| spec.truncate_to.map(|idx| Index(idx.0.saturating_add(1))));
-        let need_meta = meta_bytes.is_some();
-        let need_log = !tail.is_empty();
-        let meta_id = if need_meta {
-            Some(self.alloc_io())
-        } else {
-            None
-        };
-        let log_id = if need_log {
-            Some(self.alloc_io())
-        } else {
-            None
-        };
-        let fsync_id = self.alloc_io();
-
-        if let (Some(bytes), Some(append_id)) = (meta_bytes, meta_id) {
-            self.in_flight.insert(
-                append_id,
-                InFlight {
-                    cookie,
-                    kind: IoKind::AppendMeta { fsync_id },
-                },
-            );
-            effects.push(Effect::IoSubmit {
-                id: append_id,
-                op: IoOp::Append { bytes },
-            });
-        }
-        if let (Some(append_id), Some(from)) = (log_id, log_from) {
-            self.in_flight.insert(
-                append_id,
-                InFlight {
-                    cookie,
-                    kind: IoKind::AppendLog { from, fsync_id },
-                },
-            );
-            effects.push(Effect::IoSubmit {
-                id: append_id,
-                op: IoOp::Append { bytes: tail },
-            });
-        }
+    /// Submits one I/O and tracks it with a snapshot of what it will make durable.
+    fn submit(&mut self, kind: IoKind, op: IoOp, effects: &mut Vec<Effect>) {
+        let id = self.alloc_io();
         self.in_flight.insert(
-            fsync_id,
+            id,
             InFlight {
-                cookie,
-                kind: spec.fsync,
+                log_gen: self.log_gen,
+                cookie: self.cookie(),
+                kind,
             },
         );
-        effects.push(Effect::IoSubmit {
-            id: fsync_id,
-            op: IoOp::Fsync,
-        });
-        true
+        effects.push(Effect::IoSubmit { id, op });
     }
 
     /// Emits a single `Fsync` effect without appending data, tracking it in flight.
     pub(crate) fn persist_fsync_only(&mut self, fsync: IoKind, effects: &mut Vec<Effect>) {
-        let cookie = self.cookie();
-        let fsync_id = self.alloc_io();
-        self.in_flight.insert(
-            fsync_id,
-            InFlight {
-                cookie,
-                kind: fsync,
-            },
-        );
-        effects.push(Effect::IoSubmit {
-            id: fsync_id,
-            op: IoOp::Fsync,
-        });
+        self.submit(fsync, IoOp::Fsync, effects);
     }
 
-    /// Checks if there's an in-flight `Fsync` that covers the specified log index.
+    /// Stops the node after a disk error. Waiting clients are told `Io`: the outcome is unknown,
+    /// because their entries may already be on other nodes.
+    pub(crate) fn halt(&mut self) -> Vec<Effect> {
+        self.halted = true;
+        self.in_flight.clear();
+        let mut effects = Vec::new();
+        for p in std::mem::take(&mut self.pending) {
+            effects.extend(reply_n(
+                p.client,
+                p.request,
+                ClientResp::Err(ClientError::Io),
+                1 + p.extra_replies,
+            ));
+        }
+        effects.push(Effect::Halt);
+        effects
+    }
+
+    /// Whether an `Fsync` in flight will ack `match_index` (or more) when it completes.
     pub(crate) fn log_fsync_covers(&self, match_index: Index) -> bool {
-        self.in_flight.values().any(|job| match job.kind {
-            IoKind::LogFsync { ack: Some(ack) } => {
-                ack.log_gen == self.log_gen && ack.success && ack.match_index >= match_index
-            }
-            IoKind::LogFsync { ack: None } => job.cookie.last_index >= match_index,
-            _ => false,
+        self.in_flight.values().any(|job| {
+            job.log_gen == self.log_gen
+                && job.cookie.term == self.current_term
+                && match job.kind {
+                    IoKind::LogFsync { ack: Some(ack) } => {
+                        ack.success && ack.match_index >= match_index
+                    }
+                    IoKind::LogFsync { ack: None } => job.cookie.last_index >= match_index,
+                    _ => false,
+                }
         })
-    }
-
-    /// Drops a tracked in-flight `Fsync` operation by ID.
-    pub(crate) fn drop_paired_fsync(&mut self, fsync_id: IoId) {
-        self.in_flight.remove(&fsync_id);
     }
 }
 

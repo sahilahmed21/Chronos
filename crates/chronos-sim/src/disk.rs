@@ -7,7 +7,9 @@
 
 use std::collections::VecDeque;
 
-use chronos_protocol::{scan, Effect, Event, IoError, IoId, IoOp};
+use chronos_protocol::{
+    scan, Effect, Event, IoError, IoId, IoOp, LogEntry, NodeId, Term, WalRecord,
+};
 
 use crate::rng::Rng;
 
@@ -25,11 +27,23 @@ pub struct PendingIo {
     pub sync_len: Option<usize>,
 }
 
+/// What a node would recover if it crashed now and lost everything not yet durable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskView {
+    pub term: Term,
+    pub voted_for: Option<NodeId>,
+    /// `log[0]` is index 1. No sentinel entry.
+    pub log: Vec<LogEntry>,
+}
+
 #[derive(Default)]
 pub struct SimDisk {
     pub bytes: Vec<u8>,
     pub durable_len: usize,
     pub fail_next_fsync: bool,
+    pub fail_next_append: bool,
+    /// The first error stops the disk until the node restarts. Mirrors `FileDisk`.
+    stopped: bool,
     /// D10: Fsync completes Ok but `durable_len` does not move. Default off.
     pub fsync_ok_but_not_durable: bool,
     completions: VecDeque<Queued>,
@@ -43,6 +57,23 @@ impl SimDisk {
     pub fn durable_prefix(&self) -> &[u8] {
         let n = self.durable_len.min(self.bytes.len());
         &self.bytes[..n]
+    }
+
+    /// Replays the durable bytes. Deliberately not shared with the protocol's `recover`: an
+    /// oracle that reuses the code under test cannot see that code's bugs.
+    pub fn view(&self) -> DiskView {
+        let mut view = DiskView::default();
+        for record in scan(self.durable_prefix()).0 {
+            match record {
+                WalRecord::Meta { term, voted_for } => {
+                    view.term = term;
+                    view.voted_for = voted_for;
+                }
+                WalRecord::Entry(entry) => view.log.push(entry),
+                WalRecord::Truncate { index } => view.log.truncate(index.0 as usize),
+            }
+        }
+        view
     }
 
     /// Honest crash with no lucky tail: drop in-flight I/O, keep durable prefix.
@@ -72,6 +103,8 @@ impl SimDisk {
         self.bytes.truncate(self.durable_len.saturating_add(keep));
         self.completions.clear();
         self.fail_next_fsync = false;
+        self.fail_next_append = false;
+        self.stopped = false;
     }
 
     /// CRC scan, truncate to last good record, set `durable_len = valid_len`.
@@ -83,29 +116,36 @@ impl SimDisk {
     }
 
     /// Append mutates `bytes` immediately. Fsync snapshots `bytes.len()`.
+    ///
+    /// After the first error every operation fails and changes nothing. Writing past a failed
+    /// append would leave a hole in the WAL, and a later fsync that succeeds says nothing about
+    /// the bytes of one that failed.
     pub fn apply_op(&mut self, id: IoId, op: &IoOp) -> PendingIo {
-        match op {
+        let error = match op {
+            _ if self.stopped => Some(IoError::IoFailed),
+            IoOp::Append { .. } if self.fail_next_append => Some(IoError::IoFailed),
+            IoOp::Fsync if self.fail_next_fsync => Some(IoError::FsyncFailed),
+            _ => None,
+        };
+        if let Some(error) = error {
+            self.stopped = true;
+            return PendingIo {
+                id,
+                result: Err(error),
+                sync_len: None,
+            };
+        }
+        let sync_len = match op {
             IoOp::Append { bytes } => {
                 self.bytes.extend_from_slice(bytes);
-                PendingIo {
-                    id,
-                    result: Ok(()),
-                    sync_len: None,
-                }
+                None
             }
-            IoOp::Fsync => {
-                let fail = self.fail_next_fsync;
-                self.fail_next_fsync = false;
-                PendingIo {
-                    id,
-                    result: if fail {
-                        Err(IoError::FsyncFailed)
-                    } else {
-                        Ok(())
-                    },
-                    sync_len: Some(self.bytes.len()),
-                }
-            }
+            IoOp::Fsync => Some(self.bytes.len()),
+        };
+        PendingIo {
+            id,
+            result: Ok(()),
+            sync_len,
         }
     }
 
@@ -130,7 +170,7 @@ impl SimDisk {
                     });
                 }
                 Effect::ArmTimer { .. } | Effect::CancelTimer { .. } | Effect::Send { .. } => {}
-                Effect::Reply { .. } => {}
+                Effect::Reply { .. } | Effect::Halt => {}
             }
         }
     }

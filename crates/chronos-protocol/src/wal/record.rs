@@ -52,6 +52,21 @@ pub enum WalRecord {
     },
 }
 
+/// Whether the entry fits one WAL record. Checked before any state changes, so persisting an
+/// accepted entry cannot fail to encode.
+pub(crate) fn fits_record(entry: &LogEntry) -> bool {
+    // Tags, term, client, request and two lengths.
+    const OVERHEAD: usize = 64;
+    let data = match &entry.payload {
+        LogPayload::NoOp => 0,
+        LogPayload::Client { cmd, .. } => match cmd {
+            Cmd::Get { key } => key.len(),
+            Cmd::Put { key, value } => key.len().saturating_add(value.len()),
+        },
+    };
+    u32::try_from(data.saturating_add(OVERHEAD)).is_ok()
+}
+
 pub fn encode_record(record: &WalRecord) -> Option<Vec<u8>> {
     let payload = encode_payload(record)?;
     let len = u32::try_from(payload.len()).ok()?;

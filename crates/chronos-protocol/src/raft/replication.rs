@@ -6,9 +6,11 @@
 use crate::effect::{ClientError, ClientResp, Effect};
 use crate::event::{ClientReq, Message};
 use crate::kv::machine::apply;
-use crate::raft::state::{AeAck, IoKind, Mutant, Node, Pending, PersistSpec, Role, VoteWork};
+use crate::raft::state::{
+    AeAck, IoKind, Mutant, Node, Pending, PersistCookie, PersistSpec, Role, VoteWork,
+};
 use crate::types::{Cmd, Index, NodeId, Term};
-use crate::wal::record::{encode_record, LogEntry, LogPayload, WalRecord};
+use crate::wal::record::{fits_record, LogEntry, LogPayload};
 
 /// Sends an `AppendEntries` RPC to all peer nodes to replicate log entries.
 ///
@@ -58,20 +60,19 @@ pub(crate) fn on_heartbeat(node: &mut Node) -> Vec<Effect> {
 /// Updates the node's durable state based on the provided cookie. If the node is a leader,
 /// it checks if it can commit any new entries and replies to clients. If the sync was
 /// for a follower's `AppendEntries` processing (indicated by `ack`), it sends the reply to the leader.
+///
+/// `log_current` is false when the log was cut after this fsync was submitted.
 pub(crate) fn on_log_fsync_ok(
     node: &mut Node,
-    cookie: crate::raft::state::PersistCookie,
+    cookie: PersistCookie,
     ack: Option<AeAck>,
+    log_current: bool,
 ) -> Vec<Effect> {
-    if let Some(ack) = &ack {
-        if ack.log_gen != node.log_gen {
-            return Vec::new();
-        }
-        if ack.success && node.log.last_index() < ack.match_index {
-            return Vec::new();
-        }
-    }
     node.note_durable_meta(cookie);
+    // An ack speaks for one log in one term. If either moved on, the leader's resend earns a
+    // new one.
+    let same_term = cookie.term == node.current_term || node.is_mutant(Mutant::RestampOldAck);
+    let ack = ack.filter(|_| log_current && same_term);
     let mut effects = Vec::new();
     if node.role == Role::Leader {
         node.match_index_self = node.durable.last_index;
@@ -99,56 +100,6 @@ pub(crate) fn on_log_fsync_ok(
     effects
 }
 
-/// Handles an error during log `fsync`.
-///
-/// Iterates over pending client requests up to `last_index` and replies with an I/O error
-/// to inform clients that their requests could not be durably recorded.
-pub(crate) fn on_log_fsync_err(node: &mut Node, last_index: Index) -> Vec<Effect> {
-    let mut effects = Vec::new();
-    for p in &mut node.pending {
-        if p.index <= last_index && !p.replied {
-            let n = 1 + p.extra_replies;
-            p.replied = true;
-            p.extra_replies = 0;
-            effects.extend(reply_n(
-                p.client,
-                p.request,
-                ClientResp::Err(ClientError::Io),
-                n,
-            ));
-        }
-    }
-    effects
-}
-
-/// Handles a failure to append an entry to the log file.
-///
-/// If the failed append was beyond the durable index, it truncates the in-memory log back
-/// to a safe state, increments the log generation, and replies with I/O errors to affected clients.
-pub(crate) fn on_append_log_err(node: &mut Node, from: Index) -> Vec<Effect> {
-    if from > node.durable.last_index && node.log.truncate_after(Index(from.0.saturating_sub(1))) {
-        node.bump_log_gen();
-    }
-    let mut effects = Vec::new();
-    let mut i = 0;
-    while i < node.pending.len() {
-        if node.pending[i].index >= from {
-            let p = node.pending.remove(i);
-            if !p.replied {
-                effects.extend(reply_n(
-                    p.client,
-                    p.request,
-                    ClientResp::Err(ClientError::Io),
-                    1 + p.extra_replies,
-                ));
-            }
-        } else {
-            i += 1;
-        }
-    }
-    effects
-}
-
 /// Handles an incoming `AppendEntries` RPC.
 ///
 /// Performs term and log-matching checks. If successful, it truncates any conflicting log
@@ -165,6 +116,9 @@ pub(crate) fn on_append_entries(node: &mut Node, from: NodeId, msg: Message) -> 
         return Vec::new();
     };
     let mut effects = Vec::new();
+    if !entries.iter().all(fits_record) {
+        return effects;
+    }
     if term < node.current_term {
         effects.push(Effect::Send {
             to: from,
@@ -243,8 +197,6 @@ pub(crate) fn on_append_entries(node: &mut Node, from: NodeId, msg: Message) -> 
         return effects;
     }
 
-    let saved_log = node.log.clone();
-    let saved_gen = node.log_gen;
     let mut idx = prev_index.0.saturating_add(1);
     let mut first_appended = None;
     let mut truncate_to = None;
@@ -252,8 +204,7 @@ pub(crate) fn on_append_entries(node: &mut Node, from: NodeId, msg: Message) -> 
     for entry in entries {
         if let Some(existing) = node.log.term_at(Index(idx)) {
             if existing != entry.term {
-                if node.log.truncate_after(Index(idx.saturating_sub(1))) {
-                    node.bump_log_gen();
+                if node.truncate_log(Index(idx.saturating_sub(1))) {
                     truncate_to = Some(Index(idx.saturating_sub(1)));
                 }
                 node.log.append(entry);
@@ -275,7 +226,11 @@ pub(crate) fn on_append_entries(node: &mut Node, from: NodeId, msg: Message) -> 
     let ack = node.ae_ack(from, true, ack_index, leader_commit);
 
     if !appended && !persist_meta {
-        if ack_index <= node.durable.last_index {
+        // The ack also promises this term is on disk. Otherwise a crash could forget the term
+        // and obey an older leader that overwrites the acked entries.
+        let term_durable =
+            node.durable.term == node.current_term || node.is_mutant(Mutant::AckUnsavedTerm);
+        if term_durable && ack_index <= node.durable.last_index {
             advance_follower_commit(
                 node,
                 leader_commit.min(node.durable.last_index).min(ack_index),
@@ -297,7 +252,7 @@ pub(crate) fn on_append_entries(node: &mut Node, from: NodeId, msg: Message) -> 
         return effects;
     }
 
-    if !node.persist(
+    node.persist(
         PersistSpec {
             meta: persist_meta,
             truncate_to,
@@ -305,18 +260,8 @@ pub(crate) fn on_append_entries(node: &mut Node, from: NodeId, msg: Message) -> 
             fsync: IoKind::LogFsync { ack: Some(ack) },
         },
         &mut effects,
-    ) {
-        node.log = saved_log;
-        node.log_gen = saved_gen;
-        effects.push(Effect::Send {
-            to: from,
-            msg: Message::AppendEntriesResp {
-                term: node.current_term,
-                success: false,
-                match_index: Index(0),
-            },
-        });
-    } else if node.is_mutant(Mutant::AckBeforeFsync) {
+    );
+    if node.is_mutant(Mutant::AckBeforeFsync) {
         effects.push(Effect::Send {
             to: from,
             msg: Message::AppendEntriesResp {
@@ -427,22 +372,18 @@ pub(crate) fn client_request(node: &mut Node, req: ClientReq) -> Vec<Effect> {
         .iter_mut()
         .find(|p| p.client == req.client && p.request == req.request)
     {
-        if pending.replied {
-            return vec![Effect::Reply {
-                to: req.client,
-                request: req.request,
-                resp: ClientResp::Err(ClientError::Io),
-            }];
-        }
         pending.extra_replies = pending.extra_replies.saturating_add(1);
         return Vec::new();
     }
-    if let Some(index) = node.log.find_client(req.client, req.request) {
+    let logged = node
+        .log
+        .find_client(req.client, req.request)
+        .filter(|_| !node.is_mutant(Mutant::DropIdempotency));
+    if let Some(index) = logged {
         node.pending.push(Pending {
             index,
             client: req.client,
             request: req.request,
-            replied: false,
             extra_replies: 0,
         });
         return Vec::new();
@@ -456,19 +397,18 @@ pub(crate) fn client_request(node: &mut Node, req: ClientReq) -> Vec<Effect> {
             cmd: req.cmd.clone(),
         },
     };
-    let Some(_) = encode_record(&WalRecord::Entry(entry.clone())) else {
+    if !fits_record(&entry) {
         return vec![Effect::Reply {
             to: req.client,
             request: req.request,
             resp: ClientResp::Err(ClientError::Invalid),
         }];
-    };
+    }
     let index = node.log.append(entry);
     node.pending.push(Pending {
         index,
         client: req.client,
         request: req.request,
-        replied: false,
         extra_replies: 0,
     });
     let mut effects = Vec::new();
@@ -575,11 +515,7 @@ fn apply_committed(node: &mut Node, effects: &mut Vec<Effect>) {
                 if node.role != Role::Leader {
                     continue;
                 }
-                if !p.replied {
-                    effects.extend(reply_n(p.client, p.request, resp, 1 + p.extra_replies));
-                } else if p.extra_replies > 0 {
-                    effects.extend(reply_n(p.client, p.request, resp, p.extra_replies));
-                }
+                effects.extend(reply_n(p.client, p.request, resp, 1 + p.extra_replies));
             }
         }
     }
