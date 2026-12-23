@@ -6,7 +6,7 @@
 
 ## Context
 
-The agent-harness phase needs record/replay, fault injection and trajectory shrinking for tool-using LLM agents. Chronos' reusable Rust is about 70 lines of ddmin plus a SHA-256 digest. HTTP-level LLM recorders already exist in Python (see `INVESTIGATION.md` section 7). The time budget is about 100 hours.
+The agent-harness phase needs record/replay, fault injection and trajectory shrinking for tool-using LLM agents. Chronos' reusable Rust is about 70 lines of ddmin plus a SHA-256 digest. HTTP-level LLM recorders already exist in Python. The time budget is about 100 hours.
 
 ## Decision
 

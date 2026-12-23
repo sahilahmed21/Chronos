@@ -271,10 +271,10 @@ Disk model: process-visible buffer vs durable watermark; torn writes only past t
 
 | Document | Contents |
 |----------|----------|
-| [docs/00-project-guide.md](docs/00-project-guide.md) | Problem statement, architecture overview, and Raft primer |
 | [docs/01-understanding.md](docs/01-understanding.md) | Shared vocabulary — DST, Raft safety properties, product constraints |
 | [docs/02-architecture.md](docs/02-architecture.md) | Locked design decisions (D1–D17) — the architectural constitution |
 | [docs/03-research.md](docs/03-research.md) | Prior art survey — FoundationDB, TigerBeetle, Dropbox Nucleus, PAR |
+| [docs/adr](docs/adr/README.md) | Decisions made since, with the evidence for each |
 
 ---
 
