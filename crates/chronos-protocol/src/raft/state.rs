@@ -5,13 +5,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::effect::{ClientError, ClientResp, Effect, IoOp, TimerKind};
+use crate::kv::machine::Sessions;
+use crate::kv::store::Store;
+use crate::raft::base::{BlockWait, Incoming, NewBase, Outgoing};
 use crate::raft::log::Log;
-use crate::raft::replication::reply_n;
-use crate::types::{ClientId, Index, IoId, NodeId, RequestId, Term, TimerId};
-use crate::wal::record::{encode_record, WalRecord};
+use crate::types::{BaseRef, ClientId, Index, IoId, NodeId, RequestId, Term, TimerId};
+use crate::wal::record::{encode_entry, encode_record, WalRecord};
 
 pub const TIMER_ELECTION: TimerId = TimerId(0);
 pub const TIMER_HEARTBEAT: TimerId = TimerId(1);
+pub const TIMER_BASE_RETRY: TimerId = TimerId(2);
+pub const TIMER_APPLY: TimerId = TimerId(3);
 
 /// Deliberate protocol bugs used to measure checker detection power (ADR-0002).
 ///
@@ -23,14 +27,31 @@ pub enum Mutant {
     SkipVotePersist,
     /// Leader commits old-term entries by counting replicas (Raft Figure 8).
     CommitOldTerm,
-    /// Leader answers `Get` from memory without going through the log.
+    /// Leader answers `Get` from memory at once: no round, no wait for its no-op.
     GetFromMemory,
-    /// A retried request runs again: neither the idempotency table nor the log is searched for it.
+    /// Leader waits for its no-op but not for a majority to confirm that it still leads.
+    ReadWithoutRound,
+    /// Leader confirms the round but reads before its no-op commits, so before it knows what
+    /// older terms committed.
+    ReadBeforeNoop,
+    /// A retried request runs again: the session is asked for nothing but its existence.
     DropIdempotency,
+    /// A session keeps its highest number but not which lower ones it has seen.
+    WindowLost,
+    /// A request for an evicted session opens it again instead of answering `Expired`.
+    EvictedSessionIsNew,
     /// Follower acks `AppendEntries` before its fsync completes.
     AckBeforeFsync,
     /// New leader does not append the current-term no-op entry.
     NoLeaderNoop,
+    /// The WAL is replaced and the log cut while the new base is still being synced.
+    CutBeforeSync,
+    /// A new base is used without reading its rows back. Its names are still checked.
+    AdoptUnchecked,
+    /// A node without a usable base campaigns, and goes on leading.
+    CampaignWithoutBase,
+    /// A block from the hint is used without checking it against its name.
+    TrustHint,
     // The rest are bugs this repo really had, found on 2026-12-22 (`tests/audit.rs`).
     /// Cutting the log does not lower the durable position, so new entries are acked unsynced.
     StaleDurableIndex,
@@ -45,13 +66,21 @@ pub enum Mutant {
 }
 
 impl Mutant {
-    pub const ALL: [Mutant; 11] = [
+    pub const ALL: [Mutant; 19] = [
         Mutant::SkipVotePersist,
         Mutant::CommitOldTerm,
         Mutant::GetFromMemory,
+        Mutant::ReadWithoutRound,
+        Mutant::ReadBeforeNoop,
         Mutant::DropIdempotency,
+        Mutant::WindowLost,
+        Mutant::EvictedSessionIsNew,
         Mutant::AckBeforeFsync,
         Mutant::NoLeaderNoop,
+        Mutant::CutBeforeSync,
+        Mutant::AdoptUnchecked,
+        Mutant::CampaignWithoutBase,
+        Mutant::TrustHint,
         Mutant::StaleDurableIndex,
         Mutant::RestampOldAck,
         Mutant::StaleWaiters,
@@ -64,9 +93,17 @@ impl Mutant {
             Mutant::SkipVotePersist => "skip-vote-persist",
             Mutant::CommitOldTerm => "commit-old-term",
             Mutant::GetFromMemory => "get-from-memory",
+            Mutant::ReadWithoutRound => "read-without-round",
+            Mutant::ReadBeforeNoop => "read-before-noop",
             Mutant::DropIdempotency => "drop-idempotency",
+            Mutant::WindowLost => "window-lost",
+            Mutant::EvictedSessionIsNew => "evicted-session-is-new",
             Mutant::AckBeforeFsync => "ack-before-fsync",
             Mutant::NoLeaderNoop => "no-leader-noop",
+            Mutant::CutBeforeSync => "cut-before-sync",
+            Mutant::AdoptUnchecked => "adopt-unchecked",
+            Mutant::CampaignWithoutBase => "campaign-without-base",
+            Mutant::TrustHint => "trust-hint",
             Mutant::StaleDurableIndex => "stale-durable-index",
             Mutant::RestampOldAck => "restamp-old-ack",
             Mutant::StaleWaiters => "stale-waiters",
@@ -109,6 +146,7 @@ pub(crate) struct AeAck {
     pub success: bool,
     pub match_index: Index,
     pub leader_commit: Index,
+    pub round: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -116,6 +154,7 @@ pub(crate) enum IoKind {
     Append,
     VoteFsync { work: VoteWork },
     LogFsync { ack: Option<AeAck> },
+    Replace,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -138,7 +177,88 @@ pub(crate) struct Pending {
     pub index: Index,
     pub client: ClientId,
     pub request: RequestId,
-    pub extra_replies: u32,
+}
+
+/// A `Get` waiting on a leader.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingRead {
+    pub client: ClientId,
+    pub request: RequestId,
+    pub key: Vec<u8>,
+    /// Everything committed when the read arrived is at or below this index.
+    pub read_index: Index,
+    /// A majority must answer this round or a later one. `None` until a round starts.
+    pub round: Option<u64>,
+}
+
+impl PendingRead {
+    pub fn reply(&self, resp: ClientResp) -> Effect {
+        Effect::Reply {
+            to: self.client,
+            request: self.request,
+            resp,
+        }
+    }
+}
+
+/// The one entry-carrying `AppendEntries` a follower has not answered yet.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SentBatch {
+    pub round: u64,
+    /// The commit index it carried. If the leader has moved on, the follower must be told.
+    pub commit: Index,
+}
+
+/// Bounds on what a node holds. Tests lower them so that a short run reaches them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Encoded entries in one `AppendEntries`, and applied in one step. One larger entry is still
+    /// sent, alone.
+    pub max_batch_bytes: usize,
+    /// Requests a leader keeps waiting. Beyond that it answers `Busy`.
+    pub max_waiting: usize,
+    /// Open client sessions. Part of the replicated state: every node of a cluster needs the same
+    /// value, and it must not change once the log has a session.
+    pub max_sessions: usize,
+    /// Encoded entries applied since the last base that start the next build. At four times this,
+    /// a leader answers writes `Busy`.
+    pub build_bytes: usize,
+    /// Rows in one block of a base. One larger row gets a block of its own.
+    pub block_bytes: usize,
+    /// Bytes of a base in one `InstallBase`.
+    pub install_bytes: usize,
+}
+
+/// What an operator should know about. Kept through `Event::Recover`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// Bases taken into use, built here and received from another node.
+    pub bases_built: u64,
+    pub bases_received: u64,
+    /// New bases that could not be written, synced or confirmed. The log stays whole.
+    pub base_failures: u64,
+    /// Reads answered from a block of the hint, and those answered from a block on disk.
+    pub hint_reads: u64,
+    pub disk_reads: u64,
+    /// Times the hint had nothing, or was still silent at the next heartbeat.
+    pub hint_absent: u64,
+    /// Times the hint gave bytes that do not match the name.
+    pub hint_refused: u64,
+    /// Times `BlockSource::Disk` did not have the right bytes, which leaves no usable base.
+    pub disk_misses: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_batch_bytes: 1 << 20,
+            max_waiting: 1024,
+            max_sessions: 10_000,
+            build_bytes: 64 << 20,
+            block_bytes: 4096,
+            install_bytes: 64 << 10,
+        }
+    }
 }
 
 pub struct Node {
@@ -155,13 +275,32 @@ pub struct Node {
     pub(crate) match_index_self: Index,
     pub(crate) votes: BTreeSet<NodeId>,
     pub(crate) log_gen: u64,
-    pub(crate) store: BTreeMap<Vec<u8>, Vec<u8>>,
-    pub(crate) idempotency: BTreeMap<(ClientId, RequestId), ClientResp>,
+    pub(crate) store: Store,
+    pub(crate) sessions: Sessions,
+    /// The base that the WAL names. The log starts at its index.
+    pub(crate) base_ref: Option<BaseRef>,
+    /// The base in use cannot be read. Cleared by taking another one into use.
+    pub(crate) damaged: bool,
+    /// Set after `Recover` until the head of the base has been read.
+    pub(crate) opening: Option<IoId>,
+    pub(crate) new_base: Option<NewBase>,
+    pub(crate) incoming: Option<Incoming>,
     pub(crate) in_flight: BTreeMap<IoId, InFlight>,
     pub(crate) durable: PersistCookie,
     pub(crate) incarnation: u64,
     pub(crate) next_local: u64,
     pub(crate) pending: Vec<Pending>,
+    /// Leader only: the last round started, and the last one each follower answered.
+    pub(crate) round: u64,
+    pub(crate) round_acks: BTreeMap<NodeId, u64>,
+    pub(crate) sent: BTreeMap<NodeId, SentBatch>,
+    pub(crate) reads: Vec<PendingRead>,
+    pub(crate) block_waits: BTreeMap<IoId, BlockWait>,
+    pub(crate) outgoing: BTreeMap<NodeId, Outgoing>,
+    /// Leader only: this term's no-op. Once it commits, so has everything older terms committed.
+    pub(crate) noop_index: Index,
+    pub(crate) limits: Limits,
+    pub(crate) counters: Counters,
     /// Sim buggify: nack a matching AppendEntries. Default false. No RNG.
     pub(crate) reject_ok_ae: bool,
     /// Set by `halt`. Cleared only by `Event::Recover`.
@@ -189,13 +328,27 @@ impl Node {
             match_index_self: Index(0),
             votes: BTreeSet::new(),
             log_gen: 0,
-            store: BTreeMap::new(),
-            idempotency: BTreeMap::new(),
+            store: Store::default(),
+            sessions: Sessions::new(),
+            base_ref: None,
+            damaged: false,
+            opening: None,
+            new_base: None,
+            incoming: None,
             in_flight: BTreeMap::new(),
             durable: PersistCookie::default(),
             incarnation: 0,
             next_local: 0,
             pending: Vec::new(),
+            round: 0,
+            round_acks: BTreeMap::new(),
+            sent: BTreeMap::new(),
+            reads: Vec::new(),
+            block_waits: BTreeMap::new(),
+            outgoing: BTreeMap::new(),
+            noop_index: Index(0),
+            limits: Limits::default(),
+            counters: Counters::default(),
             reject_ok_ae: false,
             halted: false,
             mutant: None,
@@ -205,6 +358,11 @@ impl Node {
     /// Sets whether the node should simulate buggify by rejecting valid `AppendEntries`.
     pub fn set_reject_ok_ae(&mut self, yes: bool) {
         self.reject_ok_ae = yes;
+    }
+
+    /// Replaces the production limits.
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
     }
 
     /// Selects a deliberate bug. Panics if `Some` is passed in a build without the
@@ -237,14 +395,36 @@ impl Node {
         self.match_index_self
     }
 
-    /// Returns a reference to the in-memory key-value store.
-    pub fn kv_store(&self) -> &BTreeMap<Vec<u8>, Vec<u8>> {
-        &self.store
+    /// The rows written since the base, oldest layer first. A row may be in both.
+    pub fn recent_rows(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        let frozen = self.store.frozen.iter().flat_map(|f| f.job.rows.iter());
+        let rows = frozen.chain(&self.store.tail);
+        rows.map(|(k, v)| (k.as_slice(), v.as_slice()))
     }
 
-    /// Returns a reference to the idempotency cache.
-    pub fn idempotency(&self) -> &BTreeMap<(ClientId, RequestId), ClientResp> {
-        &self.idempotency
+    /// Encoded entries applied since the base, which `Limits::build_bytes` is compared with.
+    pub fn tail_bytes(&self) -> usize {
+        self.store.bytes()
+    }
+
+    /// The base this node uses, or used before it was damaged.
+    pub fn base_ref(&self) -> Option<BaseRef> {
+        self.base_ref
+    }
+
+    pub fn counters(&self) -> Counters {
+        self.counters
+    }
+
+    /// Whether rows and sessions are those after `last_applied`. Not so while the head of the base
+    /// has not been read.
+    pub fn knows_state(&self) -> bool {
+        self.base_ref.is_none() || self.store.base.is_some()
+    }
+
+    /// Returns the open client sessions.
+    pub fn sessions(&self) -> &Sessions {
+        &self.sessions
     }
 
     /// Returns the ID of the node.
@@ -297,9 +477,9 @@ impl Node {
         &self.log
     }
 
-    /// Looks up a key in the state machine and returns its value, if present.
+    /// The value of a key that was written since the base.
     pub fn kv_get(&self, key: &[u8]) -> Option<&[u8]> {
-        self.store.get(key).map(|v| v.as_slice())
+        self.store.recent(key)
     }
 
     /// Returns the total size of the cluster (peers + self).
@@ -368,12 +548,14 @@ impl Node {
         success: bool,
         match_index: Index,
         leader_commit: Index,
+        round: u64,
     ) -> AeAck {
         AeAck {
             to,
             success,
             match_index,
             leader_commit,
+            round,
         }
     }
 
@@ -429,19 +611,63 @@ impl Node {
         });
     }
 
-    /// Steps down the node to Follower role in a new term.
+    /// Steps down the node to Follower role in a new term. An election timer that runs already is
+    /// left alone: only a granted vote or a message from the leader may reset it. A leader has none
+    /// running, so it gets one.
     pub(crate) fn step_down_to(&mut self, term: Term, effects: &mut Vec<Effect>) {
         let was_leader = self.role == Role::Leader;
         self.current_term = term;
         self.voted_for = None;
         self.role = Role::Follower;
         self.votes.clear();
-        self.next_index.clear();
-        self.match_index.clear();
+        self.incoming = None;
+        self.clear_leader_state(effects);
         if was_leader {
             Self::cancel_heartbeat(effects);
+            Self::arm_election(effects);
         }
+    }
+
+    /// Steps down to `term` and saves it.
+    pub(crate) fn adopt_term(&mut self, term: Term, effects: &mut Vec<Effect>) {
+        self.step_down_to(term, effects);
+        self.persist(
+            PersistSpec {
+                meta: true,
+                truncate_to: None,
+                log_from: None,
+                fsync: IoKind::VoteFsync {
+                    work: VoteWork::Silent,
+                },
+            },
+            effects,
+        );
+    }
+
+    /// Becomes a follower without a new term.
+    pub(crate) fn follow(&mut self, effects: &mut Vec<Effect>) {
+        self.role = Role::Follower;
+        self.votes.clear();
+        self.clear_leader_state(effects);
+        Self::cancel_heartbeat(effects);
         Self::arm_election(effects);
+    }
+
+    /// Drops everything only a leader needs. Waiting reads are told `NotLeader`, which is safe
+    /// because a read changes nothing.
+    pub(crate) fn clear_leader_state(&mut self, effects: &mut Vec<Effect>) {
+        self.next_index.clear();
+        self.match_index.clear();
+        self.round = 0;
+        self.round_acks.clear();
+        self.sent.clear();
+        self.noop_index = Index(0);
+        self.outgoing.clear();
+        let waits = std::mem::take(&mut self.block_waits);
+        let reads = std::mem::take(&mut self.reads);
+        for read in waits.into_values().map(|w| w.read).chain(reads) {
+            effects.push(read.reply(ClientResp::Err(ClientError::NotLeader)));
+        }
     }
 
     /// Persist Meta, optional Truncate, and/or log entries, then one Fsync.
@@ -481,7 +707,7 @@ impl Node {
         if let Some(from) = spec.log_from {
             for i in from.0..=self.log.last_index().0 {
                 if let Some(entry) = self.log.entry(Index(i)) {
-                    tail.extend(encode_record(&WalRecord::Entry(entry.clone()))?);
+                    tail.extend(encode_entry(entry)?);
                 }
             }
         }
@@ -489,7 +715,7 @@ impl Node {
     }
 
     /// Submits one I/O and tracks it with a snapshot of what it will make durable.
-    fn submit(&mut self, kind: IoKind, op: IoOp, effects: &mut Vec<Effect>) {
+    pub(crate) fn submit(&mut self, kind: IoKind, op: IoOp, effects: &mut Vec<Effect>) -> IoId {
         let id = self.alloc_io();
         self.in_flight.insert(
             id,
@@ -500,6 +726,7 @@ impl Node {
             },
         );
         effects.push(Effect::IoSubmit { id, op });
+        id
     }
 
     /// Emits a single `Fsync` effect without appending data, tracking it in flight.
@@ -507,37 +734,41 @@ impl Node {
         self.submit(fsync, IoOp::Fsync, effects);
     }
 
-    /// Stops the node after a disk error. Waiting clients are told `Io`: the outcome is unknown,
+    /// Stops the node after a disk error. Waiting writers are told `Io`: the outcome is unknown,
     /// because their entries may already be on other nodes.
     pub(crate) fn halt(&mut self) -> Vec<Effect> {
         self.halted = true;
         self.in_flight.clear();
         let mut effects = Vec::new();
+        self.clear_leader_state(&mut effects);
         for p in std::mem::take(&mut self.pending) {
-            effects.extend(reply_n(
-                p.client,
-                p.request,
-                ClientResp::Err(ClientError::Io),
-                1 + p.extra_replies,
-            ));
+            effects.push(Effect::Reply {
+                to: p.client,
+                request: p.request,
+                resp: ClientResp::Err(ClientError::Io),
+            });
         }
         effects.push(Effect::Halt);
         effects
     }
 
-    /// Whether an `Fsync` in flight will ack `match_index` (or more) when it completes.
-    pub(crate) fn log_fsync_covers(&self, match_index: Index) -> bool {
-        self.in_flight.values().any(|job| {
-            job.log_gen == self.log_gen
-                && job.cookie.term == self.current_term
-                && match job.kind {
-                    IoKind::LogFsync { ack: Some(ack) } => {
-                        ack.success && ack.match_index >= match_index
-                    }
-                    IoKind::LogFsync { ack: None } => job.cookie.last_index >= match_index,
-                    _ => false,
+    /// Whether an `Fsync` in flight will ack `match_index` (or more) when it completes. That ack
+    /// then answers `round` too, or reads would wait for another round.
+    pub(crate) fn log_fsync_covers(&mut self, match_index: Index, round: u64) -> bool {
+        let (log_gen, term) = (self.log_gen, self.current_term);
+        self.in_flight
+            .values_mut()
+            .filter(|job| job.log_gen == log_gen && job.cookie.term == term)
+            .any(|job| match &mut job.kind {
+                IoKind::LogFsync { ack: Some(ack) }
+                    if ack.success && ack.match_index >= match_index =>
+                {
+                    ack.round = ack.round.max(round);
+                    true
                 }
-        })
+                IoKind::LogFsync { ack: None } => job.cookie.last_index >= match_index,
+                _ => false,
+            })
     }
 }
 

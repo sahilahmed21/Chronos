@@ -5,6 +5,7 @@
 
 use chronos_protocol::{ClientReq, NodeId, Timestamp};
 
+use crate::bases::BaseFault;
 use crate::check::CheckName;
 use crate::cluster::{Cluster, DelayBind, DeliveryToken, ObservedSchedule, ReplayBook, SimConfig};
 use crate::fuzz::{drain_plan, finish_report, swarm_plan, Profile, RunReport};
@@ -62,6 +63,12 @@ pub enum Atom {
         orig: usize,
         t: Timestamp,
         node: NodeId,
+    },
+    BaseFault {
+        orig: usize,
+        t: Timestamp,
+        node: NodeId,
+        fault: BaseFault,
     },
     Drop(DeliveryToken),
     Dup(DeliveryToken),
@@ -315,6 +322,15 @@ pub fn atoms_to_extras(atoms: &[Atom]) -> Vec<(Timestamp, WorldEvent)> {
             Atom::FailNextAppend { orig, t, node } => {
                 stamped.push((t.0, *orig, WorldEvent::FailNextAppend { node: *node }));
             }
+            Atom::BaseFault {
+                orig,
+                t,
+                node,
+                fault,
+            } => {
+                let (node, fault) = (*node, *fault);
+                stamped.push((t.0, *orig, WorldEvent::BaseFault { node, fault }));
+            }
             Atom::Drop(_) | Atom::Dup(_) => {}
         }
     }
@@ -456,6 +472,14 @@ pub(crate) fn atomize(
                     node: *node,
                 });
             }
+            WorldEvent::BaseFault { node, fault } => {
+                atoms.push(Atom::BaseFault {
+                    orig: i,
+                    t: *t,
+                    node: *node,
+                    fault: *fault,
+                });
+            }
             WorldEvent::Partition {
                 from,
                 to,
@@ -554,6 +578,9 @@ fn format_atom(atom: &Atom) -> String {
         }
         Atom::FailNextAppend { t, node, .. } => {
             format!("t={} FailNextAppend node={}", t.0, node.0)
+        }
+        Atom::BaseFault { t, node, fault, .. } => {
+            format!("t={} BaseFault {fault:?} node={}", t.0, node.0)
         }
         Atom::Drop(tok) => format!(
             "drop from={} to={} hash={} nth={}",

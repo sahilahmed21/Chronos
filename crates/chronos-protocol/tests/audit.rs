@@ -4,12 +4,22 @@
 use chronos_protocol::*;
 use std::collections::VecDeque;
 
-fn put(c: u64, r: u64, v: &[u8]) -> Event {
+fn open() -> Event {
     Event::ClientRequest {
         req: ClientReq {
-            client: ClientId(c),
+            client: ClientId(1),
+            request: RequestId(0),
+            cmd: Cmd::OpenSession,
+        },
+    }
+}
+fn put(s: u64, r: u64, v: &[u8]) -> Event {
+    Event::ClientRequest {
+        req: ClientReq {
+            client: ClientId(1),
             request: RequestId(r),
             cmd: Cmd::Put {
+                session: SessionId(s),
                 key: b"k".to_vec(),
                 value: v.to_vec(),
             },
@@ -22,16 +32,14 @@ fn noop(t: u64) -> LogEntry {
         payload: LogPayload::NoOp,
     }
 }
-fn cput(t: u64, c: u64, r: u64, v: &[u8]) -> LogEntry {
+fn cput(t: u64, s: u64, r: u64, v: &[u8]) -> LogEntry {
     LogEntry {
         term: Term(t),
-        payload: LogPayload::Client {
-            client: ClientId(c),
+        payload: LogPayload::Put {
+            session: SessionId(s),
             request: RequestId(r),
-            cmd: Cmd::Put {
-                key: b"k".to_vec(),
-                value: v.to_vec(),
-            },
+            key: b"k".to_vec(),
+            value: v.to_vec(),
         },
     }
 }
@@ -42,6 +50,7 @@ fn ae(term: u64, prev: u64, prev_t: u64, entries: Vec<LogEntry>, commit: u64) ->
         prev_term: Term(prev_t),
         entries,
         leader_commit: Index(commit),
+        round: 1,
     }
 }
 fn msg(from: u8, msg: Message) -> Event {
@@ -111,6 +120,7 @@ fn acks(e: &[Effect]) -> Vec<(u64, bool, u64)> {
                         term,
                         success,
                         match_index,
+                        ..
                     },
                 ..
             } => Some((term.0, *success, match_index.0)),
@@ -132,11 +142,12 @@ fn replies(e: &[Effect]) -> Vec<(u64, ClientResp)> {
 fn p01_waiter_gets_someone_elses_answer() {
     let mut n = node3(0);
     elect(&mut n, 1); // term 1, noop@1
-    go(&mut n, put(1, 11, b"mine")); // @2, not replicated
-                                     // term 2 leader (node 2) overwrites @2 with client 1 request 13
+    go(&mut n, open()); // session 2 @2
+    go(&mut n, put(2, 11, b"mine")); // @3, not replicated
+                                     // term 2 leader (node 2) overwrites @3 with request 13
     go(
         &mut n,
-        msg(2, ae(2, 1, 1, vec![cput(2, 1, 13, b"theirs")], 0)),
+        msg(2, ae(2, 2, 1, vec![cput(2, 2, 13, b"theirs")], 0)),
     );
     // node 0 becomes leader again in term 3 and commits
     go(
@@ -165,6 +176,8 @@ fn p01_waiter_gets_someone_elses_answer() {
                 term: t,
                 success: true,
                 match_index: last,
+                round: 0,
+                needs_base: None,
             },
         ),
     );
@@ -195,6 +208,8 @@ fn p02_retry_is_swallowed_after_overwrite() {
                 term: t,
                 success: true,
                 match_index: last,
+                round: 0,
+                needs_base: None,
             },
         ),
     );
@@ -266,7 +281,10 @@ fn p05_old_ack_causes_false_commit() {
     elect(&mut l, 1);
     go(&mut l, put(1, 1, b"a"));
     go(&mut l, put(1, 2, b"b"));
-    let slow = f.step(msg(0, ae(1, 0, 0, l.log().entries()[1..].to_vec(), 0)));
+    let slow = f.step(msg(
+        0,
+        ae(1, 0, 0, l.log().batch_from(Index(1), usize::MAX), 0),
+    ));
     // term 2: node 1 leads and overwrites node 0's log with a single term 2 entry
     go(&mut l, msg(1, ae(2, 0, 0, vec![noop(2)], 0)));
     assert_eq!(l.last_log_index(), Index(1));
@@ -334,8 +352,9 @@ fn p06_leader_append_error_reuses_index_and_term() {
             _ => None,
         })
         .collect();
-    // put A: append fails on the leader, but AppendEntries(A) is already out
-    let a = l.step(put(1, 1, b"A"));
+    go(&mut l, open()); // session 2 @2
+                        // put A: append fails on the leader, but AppendEntries(A) is already out
+    let a = l.step(put(2, 1, b"A"));
     for x in &a {
         match x {
             Effect::Send { to: NodeId(1), msg } => inbox.push(msg.clone()),
@@ -353,7 +372,7 @@ fn p06_leader_append_error_reuses_index_and_term() {
         }
     }
     // put B succeeds
-    let b = go(&mut l, put(1, 2, b"B"));
+    let b = go(&mut l, put(2, 2, b"B"));
     inbox.extend(b.into_iter().filter_map(|x| match x {
         Effect::Send { to: NodeId(1), msg } => Some(msg),
         _ => None,
@@ -433,7 +452,7 @@ fn p07_follower_append_error_then_ack() {
                         result: Err(IoError::IoFailed),
                     });
                 }
-                IoOp::Fsync => {
+                IoOp::Fsync | IoOp::Replace { .. } => {
                     n.step(Event::IoComplete {
                         id: *id,
                         result: Ok(()),
@@ -537,8 +556,9 @@ fn p10_acknowledged_write_is_lost() {
         ),
     );
     assert_eq!(l.role(), Role::Leader); // log = [1, noop(2)]
-    go(&mut l, put(1, 7, b"paid")); // @3
-    let ents = l.log().entries()[2..].to_vec();
+    go(&mut l, open()); // session 3 @3
+    go(&mut l, put(3, 7, b"paid")); // @4
+    let ents = l.log().batch_from(Index(2), usize::MAX);
     // f receives the entries twice (retransmission); its disk has finished nothing yet
     let _never_completes = f.step(msg(0, ae(t.0, 1, 1, ents.clone(), 0)));
     let e = f.step(msg(0, ae(t.0, 1, 1, ents, 0)));
@@ -582,6 +602,8 @@ fn p10_acknowledged_write_is_lost() {
                 term: t,
                 success: true,
                 match_index: last,
+                round: 0,
+                needs_base: None,
             },
         ),
     );
@@ -662,7 +684,7 @@ fn p11_catch_up_cost() {
                 break;
             }
         }
-        let once: u64 = ae(1, 0, 0, l.log().entries()[1..].to_vec(), 0)
+        let once: u64 = ae(1, 0, 0, l.log().batch_from(Index(1), usize::MAX), 0)
             .encode()
             .unwrap()
             .len() as u64;

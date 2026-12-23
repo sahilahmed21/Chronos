@@ -2,6 +2,7 @@
 //!
 //! Spec: `docs/02-architecture.md` § Raft vs KV.
 
+pub mod base;
 pub mod election;
 pub mod log;
 pub mod replication;

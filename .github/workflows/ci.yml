@@ -67,10 +67,12 @@ jobs:
         timeout-minutes: 30
         env:
           RUST_TEST_THREADS: "1"
-        run: cargo test --workspace --release --features chronos-sim/mutants
+        run: cargo test --workspace --release --features chronos-sim/mutants,chronos-node/mutants
 
-      - name: Clippy (protocol + sim)
+      - name: Clippy
         run: |
+          cargo clippy -p chronos-node --all-targets -- -D warnings
+          cargo clippy -p chronos-node --all-targets --features mutants -- -D warnings
           cargo clippy -p chronos-protocol -p chronos-sim --all-targets -- -D warnings
           cargo clippy -p chronos-protocol -p chronos-sim --all-targets --features chronos-sim/mutants -- -D warnings
 

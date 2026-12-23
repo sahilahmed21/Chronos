@@ -6,17 +6,21 @@
 use std::collections::BTreeMap;
 
 use chronos_protocol::codec::{put_u32_le, put_u64_le};
-use chronos_protocol::{ClientId, ClientReq, Cmd, Mutant, NodeId, RequestId, Timestamp};
+use chronos_protocol::{
+    ClientId, ClientReq, Cmd, Counters, Limits, Mutant, NodeId, RequestId, SessionId, Timestamp,
+};
 
+use crate::bases::BaseFault;
 use crate::check::{CheckFail, CheckName};
 use crate::cluster::{Cluster, SimConfig};
+use crate::hints::{HintFault, HINT_FAULTS};
 use crate::rng::Rng;
 use crate::scheduler::WorldEvent;
 use crate::trace::digest_hex;
 
 const MAX_CLIENT_OPS: usize = 40;
-/// Room for every client op, one retry each, and the faults.
-const MAX_EXTRAS: usize = 96;
+/// Room for every client op, one retry each, the sessions and the faults.
+const MAX_EXTRAS: usize = 150;
 const ELECTION_MIN_NS: u64 = 150_000_000;
 const ELECTION_MAX_NS: u64 = 300_000_000;
 const HEARTBEAT_NS: u64 = 50_000_000;
@@ -29,6 +33,34 @@ const TO_LEADER_PPM: u32 = 750_000;
 /// Share of client requests sent a second time with the same request id.
 const RETRY_PPM: u32 = 250_000;
 const RETRY_MAX_NS: u64 = 1_000_000_000;
+/// Share of brutal runs that cut one node off from all others. A deposed leader hears of its
+/// successor through any other link, so single cuts rarely leave one believing it still leads.
+const ISOLATE_PPM: u32 = 500_000;
+/// First request id of the `OpenSession`s, far from the numbers of the puts.
+const OPEN_REQUEST: u64 = 1 << 32;
+const OPEN_ATTEMPTS: u64 = 6;
+/// Chance per request that a client with low limits skips numbers. An earlier request that arrives
+/// after the skip is `Expired`.
+const SKIP_PPM: u32 = 30_000;
+const SKIP: u64 = 64;
+/// Share of runs with limits low enough to reach: two small entries per message, few waiting
+/// requests and few sessions. Clients of these runs also open more sessions and skip numbers.
+const LOW_LIMITS_PPM: u32 = 250_000;
+const LOW_SESSIONS: usize = 3;
+/// Share of runs that build bases, because a few writes are enough to start one. The others never
+/// cut a log.
+const BUILD_PPM: u32 = 600_000;
+/// Share of the building runs where a build takes about as long as an election.
+const SLOW_BUILD_PPM: u32 = 300_000;
+const SLOW_BUILD_NS: u64 = 200_000_000;
+/// Share of the building runs where the bases of a minority of nodes are damaged.
+const DAMAGE_PPM: u32 = 500_000;
+const MAX_SPOILED: u64 = 4;
+/// Share of the building runs where every hint lies, and of the rest where some do.
+const ALL_LIE_PPM: u32 = 500_000;
+const SOME_LIE_PPM: u32 = 500_000;
+/// Share of the lying runs that use every hint fault. The others use a random choice of them.
+const ALL_HINT_FAULTS_PPM: u32 = 500_000;
 
 /// Fault knobs for a run. Default is P3-safe: lie off, ppm 0, buggify off.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +126,10 @@ pub struct Coverage {
     pub dup: bool,
     pub buggify: bool,
     pub torn: bool,
+    pub bases: Counters,
+    pub hint_lies: [u64; HINT_FAULTS],
+    /// Every hint of the run lied.
+    pub hints_all_lie: bool,
 }
 
 /// Batch fold of per-run [`Coverage`].
@@ -104,6 +140,8 @@ pub struct CoverageSummary {
     pub profile: BTreeMap<&'static str, u64>,
     pub observed: BTreeMap<&'static str, u64>,
     pub pairs: BTreeMap<(&'static str, &'static str), u64>,
+    /// Sums over all runs.
+    pub bases: BTreeMap<&'static str, u64>,
 }
 
 const COVERAGE_TOP_PAIRS: usize = 16;
@@ -121,6 +159,9 @@ pub fn coverage_profile_flags(c: &Coverage) -> Vec<&'static str> {
     }
     if c.buggify {
         flags.push("buggify");
+    }
+    if c.hints_all_lie {
+        flags.push("hints_all_lie");
     }
     flags
 }
@@ -149,7 +190,30 @@ pub fn coverage_observed_flags(c: &Coverage) -> Vec<&'static str> {
     if c.torn {
         flags.push("torn");
     }
+    flags.extend(base_counts(c).into_iter().filter(|b| b.1 > 0).map(|b| b.0));
     flags
+}
+
+/// Each built or received base cut one log.
+fn base_counts(c: &Coverage) -> Vec<(&'static str, u64)> {
+    let bases = &c.bases;
+    let mut counts = vec![
+        ("base_built", bases.bases_built),
+        ("base_received", bases.bases_received),
+        ("base_failed", bases.base_failures),
+        ("base_damaged", bases.disk_misses),
+        ("read_from_hint", bases.hint_reads),
+        ("read_from_disk", bases.disk_reads),
+        ("hint_absent", bases.hint_absent),
+        ("hint_refused", bases.hint_refused),
+    ];
+    counts.extend(
+        HintFault::ALL
+            .into_iter()
+            .map(|f| f.name())
+            .zip(c.hint_lies),
+    );
+    counts
 }
 
 /// All flags for one run (profile then observed). Prefer the split helpers for new code.
@@ -170,6 +234,10 @@ where
         for &f in &coverage_profile_flags(c) {
             let e = summary.profile.entry(f).or_insert(0);
             *e = e.saturating_add(1);
+        }
+        for (what, count) in base_counts(c) {
+            let e = summary.bases.entry(what).or_insert(0);
+            *e = e.saturating_add(count);
         }
         let observed = coverage_observed_flags(c);
         for &f in &observed {
@@ -210,6 +278,10 @@ pub fn format_coverage_table(summary: &CoverageSummary) -> String {
         for (flag, count) in &summary.observed {
             s.push_str(&format!("{flag} {count}\n"));
         }
+    }
+    s.push_str("# bases (all runs together; each one built or received cut one log; hint_* are what hints did)\n");
+    for (what, count) in &summary.bases {
+        s.push_str(&format!("total_{what} {count}\n"));
     }
     s.push_str("# top pairs (observed same-run co-occurrence; not causal nesting)\n");
     let mut pairs: Vec<_> = summary.pairs.iter().collect();
@@ -291,6 +363,15 @@ pub fn encode_config(cfg: &SimConfig) -> Vec<u8> {
     put_u64_le(&mut buf, cfg.buggify_fsync_extra_ns);
     buf.push(u8::from(cfg.buggify_election_edge_max));
     buf.push(cfg.buggify_reject_ok_ae);
+    put_u64_le(&mut buf, cfg.limits.max_batch_bytes as u64);
+    put_u64_le(&mut buf, cfg.limits.max_waiting as u64);
+    put_u64_le(&mut buf, cfg.limits.max_sessions as u64);
+    put_u64_le(&mut buf, cfg.limits.build_bytes as u64);
+    put_u64_le(&mut buf, cfg.limits.block_bytes as u64);
+    put_u64_le(&mut buf, cfg.limits.install_bytes as u64);
+    put_u64_le(&mut buf, cfg.slow_build_ns);
+    buf.push(cfg.hint_liars);
+    put_u32_le(&mut buf, u32::from(cfg.hint_faults));
     buf.push(u8::from(cfg.record_roles));
     buf.push(u8::from(cfg.check_safety));
     buf.push(u8::from(cfg.check_engineering));
@@ -301,7 +382,7 @@ pub fn encode_config(cfg: &SimConfig) -> Vec<u8> {
 
 /// Workload overrides for detection-power experiments. `Default` changes nothing: the
 /// RNG stream and every digest match `swarm_plan`. `ops` stays <= `MAX_CLIENT_OPS`
-/// (the 48-op linearizability cap would otherwise abort the run and look like a detection).
+/// (the 64-op linearizability cap would otherwise abort the run and look like a detection).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Workload {
     /// Exact client ops per run (replaces the 8..16 / 16..32 draw).
@@ -352,7 +433,17 @@ pub fn swarm_plan_with(seed: u64, w: &Workload) -> SwarmPlan {
     } else {
         0
     };
-    let cfg = SimConfig {
+    let limits = if rng.bool(LOW_LIMITS_PPM) {
+        Limits {
+            max_batch_bytes: 80,
+            max_waiting: 2,
+            max_sessions: LOW_SESSIONS,
+            ..Limits::default()
+        }
+    } else {
+        Limits::default()
+    };
+    let mut cfg = SimConfig {
         n,
         election_min_ns: ELECTION_MIN_NS,
         election_max_ns: ELECTION_MAX_NS,
@@ -371,13 +462,19 @@ pub fn swarm_plan_with(seed: u64, w: &Workload) -> SwarmPlan {
         buggify_fsync_extra_ns: if slow { SLOW_FSYNC_EXTRA_NS } else { 0 },
         buggify_election_edge_max: edge,
         buggify_reject_ok_ae: reject,
+        limits,
+        slow_build_ns: 0,
+        hint_liars: 0,
+        hint_faults: 0,
         record_roles: false,
         check_safety: true,
         check_engineering: true,
         check_liveness: false,
         quiet_ns: QUIET_NS,
     };
-    let extras = plan_extras(&mut rng, profile, &cfg, w);
+    let mut extras = plan_extras(&mut rng, profile, &cfg, w);
+    plan_bases(seed, &mut cfg, &mut extras);
+    plan_hints(seed, &mut cfg);
     SwarmPlan {
         profile,
         cfg,
@@ -488,6 +585,9 @@ pub(crate) fn finish_report(
             || cfg.buggify_election_edge_max
             || cfg.buggify_reject_ok_ae != 0,
         torn: cluster.torn_applied(),
+        bases: cluster.base_counters(),
+        hint_lies: cluster.hint_lies(),
+        hints_all_lie: cfg.hint_liars == all_nodes(cfg.n),
     };
     RunReport {
         seed,
@@ -684,6 +784,79 @@ fn parse_hex(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Low limits for bases and faults around them. Has its own stream, so that the rest of the plan does
+/// not depend on it.
+fn plan_bases(seed: u64, cfg: &mut SimConfig, extras: &mut Vec<(Timestamp, WorldEvent)>) {
+    let mut rng = Rng::new(seed ^ 0xBA5E_BA5E_BA5E_BA5E);
+    if !rng.bool(BUILD_PPM) {
+        return;
+    }
+    // A small put is 38 bytes in the log. Its row is 13 bytes in a block.
+    cfg.limits.build_bytes = rng.delay_ns(50, 400) as usize;
+    cfg.limits.block_bytes = rng.delay_ns(1, 60) as usize;
+    cfg.limits.install_bytes = rng.delay_ns(20, 300) as usize;
+    if rng.bool(SLOW_BUILD_PPM) {
+        cfg.slow_build_ns = SLOW_BUILD_NS;
+    }
+    for _ in 0..rng.delay_ns(0, MAX_SPOILED) {
+        let Some(at) = pick_time(&mut rng, cfg.max_ns) else {
+            return;
+        };
+        let node = NodeId(pick_idx(&mut rng, usize::from(cfg.n)) as u8);
+        let fault = BaseFault::SPOIL[pick_idx(&mut rng, BaseFault::SPOIL.len())];
+        extras.push((at, WorldEvent::BaseFault { node, fault }));
+    }
+    if !rng.bool(DAMAGE_PPM) {
+        return;
+    }
+    // A minority, or the cluster may never be able to go on.
+    let first = pick_idx(&mut rng, usize::from(cfg.n));
+    for k in 0..rng.delay_ns(1, u64::from(cfg.n - 1) / 2) {
+        let node = NodeId(((first as u64 + k) % u64::from(cfg.n)) as u8);
+        let fault = BaseFault::DAMAGE[pick_idx(&mut rng, BaseFault::DAMAGE.len())];
+        let crash = extras.iter().find_map(|(t, e)| match e {
+            WorldEvent::Crash { node: n, .. } if *n == node => Some(Timestamp(t.0 + 1)),
+            _ => None,
+        });
+        // Half of the time while the node is down, so that it finds the damage at its start.
+        let at = match crash.filter(|_| rng.bool(500_000)) {
+            Some(at) => at,
+            // Later, when there is a base to damage.
+            None => match pick_time_from(&mut rng, cfg.max_ns / 2, cfg.max_ns) {
+                Some(at) => at,
+                None => return,
+            },
+        };
+        extras.push((at, WorldEvent::BaseFault { node, fault }));
+    }
+}
+
+fn all_nodes(n: u8) -> u8 {
+    (1u8 << n) - 1
+}
+
+/// Which hints lie and how. A run without bases never asks one.
+fn plan_hints(seed: u64, cfg: &mut SimConfig) {
+    let mut rng = Rng::new(seed ^ 0x4117_4117_4117_4117);
+    if cfg.limits.build_bytes == Limits::default().build_bytes {
+        return;
+    }
+    let all = u64::from(all_nodes(cfg.n));
+    cfg.hint_liars = if rng.bool(ALL_LIE_PPM) {
+        all as u8
+    } else if rng.bool(SOME_LIE_PPM) {
+        rng.delay_ns(1, all) as u8
+    } else {
+        return;
+    };
+    let every_fault = (1u64 << HINT_FAULTS) - 1;
+    cfg.hint_faults = if rng.bool(ALL_HINT_FAULTS_PPM) {
+        every_fault as u16
+    } else {
+        rng.delay_ns(1, every_fault) as u16
+    };
+}
+
 /// Stochastically plans the extra injected faults (crashes, partitions, clients) for a fuzz run.
 fn plan_extras(
     rng: &mut Rng,
@@ -747,24 +920,18 @@ fn plan_extras(
             to = NodeId((from.0 + 1) % cfg.n);
         }
         let asymmetric = profile == Profile::Brutal && rng.bool(200_000);
-        extras.push((
-            at,
-            WorldEvent::Partition {
-                from,
-                to,
-                connected: false,
-                asymmetric,
-            },
-        ));
-        extras.push((
-            heal_at,
-            WorldEvent::Partition {
-                from,
-                to,
-                connected: true,
-                asymmetric,
-            },
-        ));
+        push_cut(&mut extras, (from, to), asymmetric, at, heal_at);
+    }
+    if profile == Profile::Brutal && rng.bool(ISOLATE_PPM) {
+        let hold = cfg.election_max_ns.saturating_mul(rng.delay_ns(3, 8));
+        let node = NodeId(pick_idx(rng, usize::from(cfg.n)) as u8);
+        if let Some(at) = pick_time_from(rng, 1, cfg.max_ns.saturating_sub(hold).saturating_add(1))
+        {
+            let heal_at = Timestamp(at.0.saturating_add(hold));
+            for peer in (0..cfg.n).map(NodeId).filter(|p| *p != node) {
+                push_cut(&mut extras, (node, peer), false, at, heal_at);
+            }
+        }
     }
 
     let n_fsync = match profile {
@@ -798,6 +965,8 @@ fn plan_extras(
         extras.push((at, WorldEvent::FailNextAppend { node }));
     }
 
+    let sessions = plan_sessions(rng, cfg, &mut extras);
+
     let n_ops = match (w.ops, profile) {
         (Some(n), _) => n,
         (None, Profile::Calm) => rng.delay_ns(8, 16) as usize,
@@ -816,6 +985,9 @@ fn plan_extras(
             continue;
         };
         let client_i = if rng.bool(500_000) { 2 } else { 1 };
+        if cfg.limits.max_sessions == LOW_SESSIONS && rng.bool(SKIP_PPM) {
+            next_req[client_i] = next_req[client_i].saturating_add(SKIP);
+        }
         let request = next_req[client_i];
         next_req[client_i] = request.saturating_add(1);
         let key = if w.keys == 0 || w.keys == 2 {
@@ -828,16 +1000,17 @@ fn plan_extras(
             let k = w.keys.min(KEY_NAMES.len());
             KEY_NAMES[rng.delay_ns(0, k as u64 - 1) as usize].to_vec()
         };
+        // The latest one opened by then. The first is opened at time 1, before any request.
+        let opened = &sessions[client_i];
+        let session = opened[opened.partition_point(|(from, _)| *from <= at) - 1].1;
         let cmd = if rng.bool(250_000) {
             Cmd::Get { key }
         } else {
             Cmd::Put {
+                session,
                 key,
-                value: if rng.bool(500_000) {
-                    b"a".to_vec()
-                } else {
-                    b"b".to_vec()
-                },
+                // Unique, so a read of an old value can never pass for a read of a newer one.
+                value: format!("{client_i}-{request}").into_bytes(),
             }
         };
         let req = ClientReq {
@@ -860,6 +1033,69 @@ fn plan_extras(
     debug_assert!(timestamps_within(&extras, cfg.max_ns));
     debug_assert!(crash_windows_disjoint(&extras));
     extras
+}
+
+/// Sessions of clients 1 and 2 as `(time of the first attempt, id for `Cmd::Put`)`. Index 0 is
+/// unused. Every `OpenSession` is sent again until it is answered.
+fn plan_sessions(
+    rng: &mut Rng,
+    cfg: &SimConfig,
+    extras: &mut Vec<(Timestamp, WorldEvent)>,
+) -> [Vec<(Timestamp, SessionId)>; 3] {
+    let mut sessions = [Vec::new(), Vec::new(), Vec::new()];
+    for (client, opened) in sessions.iter_mut().enumerate().skip(1) {
+        let extra = if cfg.limits.max_sessions == LOW_SESSIONS {
+            rng.delay_ns(1, 2)
+        } else {
+            0
+        };
+        let mut starts = vec![1];
+        starts.extend((0..extra).map(|_| rng.delay_ns(1, cfg.max_ns / 2)));
+        starts.sort_unstable();
+        for (k, start) in starts.into_iter().enumerate() {
+            let request = OPEN_REQUEST.saturating_add(k as u64);
+            for attempt in 0..OPEN_ATTEMPTS {
+                let base = start.saturating_add(cfg.election_max_ns.saturating_mul(attempt));
+                let Some(at) = pick_time_from(
+                    rng,
+                    base,
+                    cfg.max_ns.min(base.saturating_add(cfg.election_max_ns)),
+                ) else {
+                    break;
+                };
+                let node = NodeId(pick_idx(rng, usize::from(cfg.n)) as u8);
+                let req = ClientReq {
+                    client: ClientId(client as u64),
+                    request: RequestId(request),
+                    cmd: Cmd::OpenSession,
+                };
+                extras.push((at, client_event(rng, node, req)));
+            }
+            opened.push((Timestamp(start), SessionId(request)));
+        }
+    }
+    sessions
+}
+
+/// Cuts one link at `at` and heals it at `heal_at`.
+fn push_cut(
+    extras: &mut Vec<(Timestamp, WorldEvent)>,
+    (from, to): (NodeId, NodeId),
+    asymmetric: bool,
+    at: Timestamp,
+    heal_at: Timestamp,
+) {
+    for (t, connected) in [(at, false), (heal_at, true)] {
+        extras.push((
+            t,
+            WorldEvent::Partition {
+                from,
+                to,
+                connected,
+                asymmetric,
+            },
+        ));
+    }
 }
 
 /// One client attempt, aimed at the leader or at `node`.
@@ -1057,6 +1293,12 @@ fn encode_extra(buf: &mut Vec<u8>, ev: &WorldEvent) -> bool {
             buf.push(node.0);
             true
         }
+        WorldEvent::BaseFault { node, fault } => {
+            buf.push(7);
+            buf.push(node.0);
+            buf.push(*fault as u8);
+            true
+        }
         _ => false,
     }
 }
@@ -1071,8 +1313,14 @@ fn encode_client(buf: &mut Vec<u8>, node: NodeId, req: &ClientReq) {
             put_u32_le(buf, key.len() as u32);
             buf.extend_from_slice(key);
         }
-        Cmd::Put { key, value } => {
+        Cmd::OpenSession => buf.push(2),
+        Cmd::Put {
+            session,
+            key,
+            value,
+        } => {
             buf.push(1);
+            put_u64_le(buf, session.0);
             put_u32_le(buf, key.len() as u32);
             buf.extend_from_slice(key);
             put_u32_le(buf, value.len() as u32);
@@ -1093,6 +1341,8 @@ fn hex_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chronos_protocol::{ClientError, ClientResp};
+
     fn is_planned_kind(ev: &WorldEvent) -> bool {
         matches!(
             ev,
@@ -1103,15 +1353,18 @@ mod tests {
                 | WorldEvent::ClientToLeader { .. }
                 | WorldEvent::FailNextFsync { .. }
                 | WorldEvent::FailNextAppend { .. }
+                | WorldEvent::BaseFault { .. }
         )
     }
 
-    /// Distinct requests. A retry is the same operation.
+    /// Distinct gets and puts. A retry is the same operation.
     fn client_op_count(extras: &[(Timestamp, WorldEvent)]) -> usize {
         extras
             .iter()
             .filter_map(|(_, e)| match e {
-                WorldEvent::ClientInject { req, .. } | WorldEvent::ClientToLeader { req, .. } => {
+                WorldEvent::ClientInject { req, .. } | WorldEvent::ClientToLeader { req, .. }
+                    if req.cmd != Cmd::OpenSession =>
+                {
                     Some((req.client, req.request))
                 }
                 _ => None,
@@ -1170,7 +1423,18 @@ mod tests {
             assert!(plan.cfg.torn_suffix);
             assert!(plan.cfg.drop_ppm <= 50_000);
             assert!(client_op_count(&plan.extras) <= MAX_CLIENT_OPS);
-            assert!(plan.extras.len() <= MAX_EXTRAS);
+            let mut damaged = std::collections::BTreeSet::new();
+            let mut base_faults = 0;
+            for (_, event) in &plan.extras {
+                if let WorldEvent::BaseFault { node, fault } = event {
+                    base_faults += 1;
+                    if BaseFault::DAMAGE.contains(fault) {
+                        damaged.insert(*node);
+                    }
+                }
+            }
+            assert!(damaged.len() * 2 < usize::from(plan.cfg.n), "seed {seed}");
+            assert!(plan.extras.len() - base_faults <= MAX_EXTRAS);
             assert!(plan.extras.iter().all(|(_, e)| is_planned_kind(e)));
             assert!(plan.extras.iter().all(|(t, _)| t.0 >= 1));
             let cuts = plan
@@ -1331,6 +1595,9 @@ mod tests {
                 dup: false,
                 buggify: false,
                 torn: false,
+                bases: Counters::default(),
+                hint_lies: [0; HINT_FAULTS],
+                hints_all_lie: false,
             },
         }
     }
@@ -1577,6 +1844,27 @@ mod tests {
         assert!(crash_windows_disjoint(&report.extras));
     }
 
+    /// Low limits are worthless if no run reaches them.
+    #[test]
+    fn the_swarm_reaches_busy_expired_and_eviction() {
+        let (mut busy, mut expired, mut evicted) = (0, 0, 0);
+        for seed in 0..64 {
+            let plan = swarm_plan(seed);
+            let cluster = drain_plan(seed, &plan.cfg, &plan.extras, &[]);
+            let count = |want: fn(&ClientResp) -> bool| {
+                cluster.replies().iter().filter(|(_, r)| want(r)).count()
+            };
+            busy += count(|r| matches!(r, ClientResp::Err(ClientError::Busy)));
+            expired += count(|r| matches!(r, ClientResp::Err(ClientError::Expired)));
+            let opened = count(|r| matches!(r, ClientResp::Session { .. }));
+            evicted += opened.saturating_sub(plan.cfg.limits.max_sessions);
+        }
+        assert!(
+            busy > 0 && expired > 0 && evicted > 0,
+            "busy={busy} expired={expired} evicted={evicted}"
+        );
+    }
+
     #[test]
     fn coverage_is_observed_not_configured() {
         for seed in 0..64 {
@@ -1612,6 +1900,9 @@ mod tests {
             dup: false,
             buggify: false,
             torn: false,
+            bases: Counters::default(),
+            hint_lies: [0; HINT_FAULTS],
+            hints_all_lie: false,
         };
         let b = Coverage {
             n: 5,
@@ -1624,6 +1915,9 @@ mod tests {
             dup: false,
             buggify: false,
             torn: false,
+            bases: Counters::default(),
+            hint_lies: [0; HINT_FAULTS],
+            hints_all_lie: false,
         };
         let summary = aggregate_coverage([&a, &b]);
         assert_eq!(summary.runs, 2);
@@ -1651,6 +1945,9 @@ mod tests {
             dup: false,
             buggify: false,
             torn: false,
+            bases: Counters::default(),
+            hint_lies: [0; HINT_FAULTS],
+            hints_all_lie: false,
         };
         assert_eq!(coverage_profile_flags(&c), vec!["n_other"]);
         assert!(coverage_observed_flags(&c).is_empty());
@@ -1674,6 +1971,9 @@ mod tests {
             dup: false,
             buggify: true,
             torn: false,
+            bases: Counters::default(),
+            hint_lies: [0; HINT_FAULTS],
+            hints_all_lie: false,
         };
         let text = format_coverage_table(&aggregate_coverage([&c]));
         assert!(text.contains("# profile"));
@@ -1706,6 +2006,9 @@ mod tests {
             dup: false,
             buggify: false,
             torn: false,
+            bases: Counters::default(),
+            hint_lies: [0; HINT_FAULTS],
+            hints_all_lie: false,
         };
         let text = format_coverage_table(&aggregate_coverage([&a]));
         assert!(text.contains("# coverage runs=1"));

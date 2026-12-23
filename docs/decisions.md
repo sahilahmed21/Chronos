@@ -6,9 +6,9 @@ Fill in each answer yourself, in under five lines and without looking at the cod
    -
 2. Why does a new leader need the no-op entry, and why can it only commit current-term entries by counting replicas (Figure 8)?
    -
-3. Gets go through the log. How would you serve linearizable reads without it, and what breaks with leases and clock drift?
+3. Gets do not go through the log. Why does ReadIndex need both a round and the term's no-op, and what breaks with leases and clock drift?
    -
-4. What is the linearizability checker's complexity, why is it capped at 48 operations, and what would per-key decomposition buy?
+4. What is the linearizability checker's complexity, why is it capped at 64 operations, and what does per-key decomposition buy?
    -
 5. Seed 281: how did you know the checker was wrong and the protocol was right? Why is `Io` indeterminate but `NotLeader` definite?
    -
@@ -20,9 +20,11 @@ Fill in each answer yourself, in under five lines and without looking at the cod
    -
 9. Which storage faults does the WAL survive, and which can Raft not survive (fsync lies, bitrot in the durable prefix)?
    -
-10. How long does the idempotency table live, and what changes when snapshots exist?
+10. What does a session remember, when does it answer `Expired`, and why may only the log decide which session is evicted?
    -
-11. Agent harness: why does `pass^k` here not measure model variance?
+11. Why is a new base synced, read back and named by the WAL before the log is cut, and what may a node do whose base is damaged?
    -
-12. (Optional, experimental extra.) What stops a prompt-injected tool result from becoming a privileged call, and what does the sandbox not stop?
+12. Agent harness: why does `pass^k` here not measure model variance?
+   -
+13. (Optional, experimental extra.) What stops a prompt-injected tool result from becoming a privileged call, and what does the sandbox not stop?
    -

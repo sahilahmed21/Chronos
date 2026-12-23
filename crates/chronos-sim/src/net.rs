@@ -40,6 +40,8 @@ pub enum RpcKind {
     RequestVoteResp,
     AppendEntries,
     AppendEntriesResp,
+    InstallBase,
+    InstallBaseResp,
 }
 
 pub fn rpc_kind(msg: &Message) -> RpcKind {
@@ -49,6 +51,8 @@ pub fn rpc_kind(msg: &Message) -> RpcKind {
         Message::RequestVoteResp { .. } => RpcKind::RequestVoteResp,
         Message::AppendEntries { .. } => RpcKind::AppendEntries,
         Message::AppendEntriesResp { .. } => RpcKind::AppendEntriesResp,
+        Message::InstallBase { .. } => RpcKind::InstallBase,
+        Message::InstallBaseResp { .. } => RpcKind::InstallBaseResp,
     }
 }
 

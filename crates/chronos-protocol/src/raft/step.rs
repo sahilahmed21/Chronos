@@ -4,9 +4,13 @@
 
 use crate::effect::Effect;
 use crate::event::{Event, IoError, Message};
+use crate::raft::base;
 use crate::raft::election;
 use crate::raft::replication;
-use crate::raft::state::{IoKind, Mutant, Node, PersistCookie, TIMER_ELECTION, TIMER_HEARTBEAT};
+use crate::raft::state::{
+    IoKind, Mutant, Node, PersistCookie, TIMER_APPLY, TIMER_BASE_RETRY, TIMER_ELECTION,
+    TIMER_HEARTBEAT,
+};
 use crate::types::Index;
 use crate::wal::record::{scan, WalRecord};
 
@@ -32,6 +36,8 @@ pub fn step(node: &mut Node, event: Event) -> Vec<Effect> {
             election::on_election_timeout(node)
         }
         Event::TimerFired { timer } if timer == TIMER_HEARTBEAT => replication::on_heartbeat(node),
+        Event::TimerFired { timer } if timer == TIMER_BASE_RETRY => base::on_retry_timer(node),
+        Event::TimerFired { timer } if timer == TIMER_APPLY => replication::on_apply_timer(node),
         Event::TimerFired { .. } => Vec::new(),
         Event::MessageReceived { from, msg } => {
             if !node.is_member(from) {
@@ -45,11 +51,15 @@ pub fn step(node: &mut Node, event: Event) -> Vec<Effect> {
                 Message::AppendEntriesResp { .. } => {
                     replication::on_append_entries_resp(node, from, msg)
                 }
+                Message::InstallBase { .. } => base::on_install_base(node, from, msg),
+                Message::InstallBaseResp { .. } => base::on_install_base_resp(node, from, msg),
             }
         }
         Event::Recover { durable } => recover(node, durable),
         Event::ClientRequest { req } => replication::client_request(node, req),
         Event::IoComplete { id, result } => io_complete(node, id, result),
+        Event::BaseDone { id, result } => base::on_base_done(node, id, result),
+        Event::BlockRead { read, result } => base::on_block_read(node, read, result),
     }
 }
 
@@ -57,18 +67,25 @@ pub fn step(node: &mut Node, event: Event) -> Vec<Effect> {
 ///
 /// Increments the incarnation to invalidate pending I/O operations from before the crash,
 /// and replays WAL entries (metadata, log entries, and truncations) to reconstruct the log.
+/// Halts if an intact record cannot be decoded: starting without it could break a promise.
 fn recover(node: &mut Node, durable: Vec<u8>) -> Vec<Effect> {
     let id = node.id;
     let peers = node.peers.clone();
     let incarnation = node.incarnation.saturating_add(1);
     let reject_ok_ae = node.reject_ok_ae;
     let mutant = node.mutant;
+    let limits = node.limits;
+    let counters = node.counters;
     *node = Node::new(id, peers);
     node.incarnation = incarnation;
     node.reject_ok_ae = reject_ok_ae;
     node.mutant = mutant;
+    node.limits = limits;
+    node.counters = counters;
 
-    let (records, _) = scan(&durable);
+    let Ok((records, _)) = scan(&durable) else {
+        return node.halt();
+    };
     for record in records {
         match record {
             WalRecord::Meta { term, voted_for } => {
@@ -83,6 +100,10 @@ fn recover(node: &mut Node, durable: Vec<u8>) -> Vec<Effect> {
                     node.bump_log_gen();
                 }
             }
+            WalRecord::BaseRef(base) => {
+                node.log.reset(base.index, base.term);
+                node.base_ref = Some(base);
+            }
         }
     }
     node.durable = PersistCookie {
@@ -91,11 +112,13 @@ fn recover(node: &mut Node, durable: Vec<u8>) -> Vec<Effect> {
         last_index: node.log.last_index(),
         last_term: node.log.last_term(),
     };
-    node.commit_index = Index(0);
-    node.last_applied = Index(0);
+    // Only committed entries are in a base.
+    node.commit_index = node.log.start();
+    node.last_applied = node.log.start();
 
     let mut effects = Vec::new();
     Node::arm_election(&mut effects);
+    base::open(node, &mut effects);
     effects
 }
 
@@ -132,6 +155,7 @@ fn io_complete(
         IoKind::LogFsync { ack } => {
             replication::on_log_fsync_ok(node, job.cookie, ack, log_current)
         }
+        IoKind::Replace => base::on_wal_replaced(node, job.cookie),
     }
 }
 
@@ -141,22 +165,30 @@ mod tests {
     use crate::effect::{ClientError, ClientResp, Effect, IoOp};
     use crate::event::{ClientReq, Event, IoError, Message};
     use crate::raft::state::Role;
-    use crate::types::{ClientId, Cmd, Index, NodeId, RequestId, Term};
+    use crate::types::{ClientId, Cmd, Index, NodeId, RequestId, SessionId, Term};
     use crate::wal::record::{LogEntry, LogPayload};
     use std::collections::VecDeque;
 
-    /// Helper function to create a test `Put` client request event.
-    fn put(request: u64) -> Event {
+    /// The session `solo_leader` opens, right after the no-op.
+    const SESSION: SessionId = SessionId(2);
+
+    fn put_value(request: u64, value: &[u8]) -> Event {
         Event::ClientRequest {
             req: ClientReq {
                 client: ClientId(1),
                 request: RequestId(request),
                 cmd: Cmd::Put {
+                    session: SESSION,
                     key: b"k".to_vec(),
-                    value: b"v".to_vec(),
+                    value: value.to_vec(),
                 },
             },
         }
+    }
+
+    /// Helper function to create a test `Put` client request event.
+    fn put(request: u64) -> Event {
+        put_value(request, b"v")
     }
 
     /// Helper function to create a test `Get` client request event.
@@ -191,7 +223,7 @@ mod tests {
                                 Err(IoError::IoFailed)
                             }
                         }
-                        IoOp::Fsync => {
+                        IoOp::Fsync | IoOp::Replace { .. } => {
                             if fsync_ok {
                                 Ok(())
                             } else {
@@ -216,11 +248,22 @@ mod tests {
         assert_eq!(node.role(), Role::Leader);
     }
 
-    /// Creates and returns a single-node cluster already in the Leader state.
+    /// Creates and returns a single-node cluster already in the Leader state, with an open session.
     fn solo_leader() -> Node {
         let mut node = Node::new(NodeId(0), Vec::new());
         node.step(Event::Recover { durable: vec![] });
         elect_solo(&mut node);
+        let open = Event::ClientRequest {
+            req: ClientReq {
+                client: ClientId(1),
+                request: RequestId(0),
+                cmd: Cmd::OpenSession,
+            },
+        };
+        assert_eq!(
+            drive(&mut node, open, true),
+            vec![ClientResp::Session { id: SESSION }]
+        );
         node
     }
 
@@ -335,7 +378,7 @@ mod tests {
     fn halt_answers_every_waiting_attempt() {
         let mut node = solo_leader();
         let submitted = node.step(put(1));
-        assert!(node.step(put(1)).is_empty());
+        node.step(put(1));
         let effects = node.step(Event::IoComplete {
             id: fsync_ids(&submitted)[0],
             result: Err(IoError::FsyncFailed),
@@ -375,18 +418,38 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_after_apply_replies_without_append() {
+    fn duplicate_after_apply_is_answered_but_does_not_run_again() {
         let mut node = solo_leader();
-        drive(&mut node, put(1), true);
-        let effects = node.step(put(1));
-        assert_eq!(effects.len(), 1);
-        assert!(matches!(
-            effects[0],
-            Effect::Reply {
-                resp: ClientResp::Ok { .. },
-                ..
-            }
-        ));
+        drive(&mut node, put_value(1, b"old"), true);
+        drive(&mut node, put_value(2, b"new"), true);
+        assert_eq!(
+            drive(&mut node, put_value(1, b"old"), true),
+            vec![ClientResp::Ok {
+                value: b"old".to_vec()
+            }]
+        );
+        assert_eq!(node.kv_get(b"k"), Some(b"new".as_slice()));
+    }
+
+    #[test]
+    fn put_without_a_session_or_a_number_does_not_run() {
+        let mut node = solo_leader();
+        let expired = vec![ClientResp::Err(ClientError::Expired)];
+        let unknown = Event::ClientRequest {
+            req: ClientReq {
+                client: ClientId(1),
+                request: RequestId(1),
+                cmd: Cmd::Put {
+                    session: SessionId(99),
+                    key: b"k".to_vec(),
+                    value: b"v".to_vec(),
+                },
+            },
+        };
+        assert_eq!(drive(&mut node, unknown, true), expired);
+        let invalid = vec![ClientResp::Err(ClientError::Invalid)];
+        assert_eq!(drive(&mut node, put(0), true), invalid);
+        assert!(node.kv_get(b"k").is_none());
     }
 
     #[test]
@@ -394,9 +457,9 @@ mod tests {
         let mut node = solo_leader();
         let first = node.step(put(1));
         let second = node.step(put(1));
-        assert!(second.is_empty());
         let mut replies = Vec::new();
         replies.extend(drain_io(&mut node, first, true, true));
+        replies.extend(drain_io(&mut node, second, true, true));
         assert_eq!(replies.len(), 2);
         assert!(replies.iter().all(|r| matches!(r, ClientResp::Ok { .. })));
     }
@@ -436,24 +499,28 @@ mod tests {
 
     #[test]
     fn recover_rebuilds_log_without_applying() {
-        let bytes =
+        let open = WalRecord::Entry(LogEntry {
+            term: Term(1),
+            payload: LogPayload::OpenSession,
+        });
+        let mut bytes = crate::wal::record::encode_record(&open).unwrap();
+        bytes.extend(
             crate::wal::record::encode_record(&crate::wal::record::WalRecord::Entry(LogEntry {
                 term: Term(1),
-                payload: LogPayload::Client {
-                    client: ClientId(1),
+                payload: LogPayload::Put {
+                    session: SessionId(1),
                     request: RequestId(1),
-                    cmd: Cmd::Put {
-                        key: b"k".to_vec(),
-                        value: b"v".to_vec(),
-                    },
+                    key: b"k".to_vec(),
+                    value: b"v".to_vec(),
                 },
             }))
-            .unwrap();
+            .unwrap(),
+        );
         let mut node = Node::new(NodeId(0), Vec::new());
         node.step(Event::Recover { durable: bytes });
         assert_eq!(node.commit_index(), Index(0));
         assert!(node.kv_get(b"k").is_none());
-        assert_eq!(node.last_log_index(), Index(1));
+        assert_eq!(node.last_log_index(), Index(2));
         elect_solo(&mut node);
         assert_eq!(node.kv_get(b"k"), Some(b"v".as_slice()));
     }
@@ -538,6 +605,7 @@ mod tests {
                 payload: LogPayload::NoOp,
             }],
             leader_commit: Index(0),
+            round: 1,
         };
         let effects = follower.step(Event::MessageReceived {
             from: NodeId(0),
@@ -591,6 +659,7 @@ mod tests {
                 payload: LogPayload::NoOp,
             }],
             leader_commit: Index(0),
+            round: 1,
         }
     }
 
@@ -667,6 +736,19 @@ mod tests {
     }
 
     #[test]
+    fn recover_refuses_an_intact_record_it_cannot_decode() {
+        // An entry with payload tag 1, which older versions wrote for client requests.
+        let payload = [1, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let len = 10u32.to_le_bytes();
+        let crc = crate::codec::crc32(&[&len[..], &payload].concat());
+        let durable = [&len[..], &crc.to_le_bytes(), &payload].concat();
+        let mut node = Node::new(NodeId(0), Vec::new());
+        assert_eq!(node.step(Event::Recover { durable }), vec![Effect::Halt]);
+        let timer = TIMER_ELECTION;
+        assert!(node.step(Event::TimerFired { timer }).is_empty());
+    }
+
+    #[test]
     fn stale_log_fsync_after_truncate_does_not_ack_old_prefix() {
         let mut follower = Node::new(NodeId(1), vec![NodeId(0)]);
         follower.step(Event::Recover { durable: vec![] });
@@ -704,13 +786,11 @@ mod tests {
         let put =
             crate::wal::record::encode_record(&crate::wal::record::WalRecord::Entry(LogEntry {
                 term: Term(1),
-                payload: LogPayload::Client {
-                    client: ClientId(1),
+                payload: LogPayload::Put {
+                    session: SessionId(1),
                     request: RequestId(1),
-                    cmd: Cmd::Put {
-                        key: b"k".to_vec(),
-                        value: b"old".to_vec(),
-                    },
+                    key: b"k".to_vec(),
+                    value: b"old".to_vec(),
                 },
             }))
             .unwrap();

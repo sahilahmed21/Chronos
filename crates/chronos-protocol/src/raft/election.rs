@@ -19,6 +19,12 @@ pub(crate) fn on_election_timeout(node: &mut Node) -> Vec<Effect> {
     if node.role == Role::Leader {
         return Vec::new();
     }
+    let may_campaign = node.has_usable_base() || node.is_mutant(Mutant::CampaignWithoutBase);
+    if !may_campaign || node.is_installing() {
+        let mut effects = Vec::new();
+        Node::arm_election(&mut effects);
+        return effects;
+    }
     node.current_term = Term(node.current_term.0.saturating_add(1));
     node.voted_for = Some(node.id);
     node.role = Role::Candidate;
@@ -189,18 +195,7 @@ pub(crate) fn on_request_vote_resp(node: &mut Node, from: NodeId, msg: Message) 
     };
     let mut effects = Vec::new();
     if term > node.current_term {
-        node.step_down_to(term, &mut effects);
-        node.persist(
-            PersistSpec {
-                meta: true,
-                truncate_to: None,
-                log_from: None,
-                fsync: IoKind::VoteFsync {
-                    work: VoteWork::Silent,
-                },
-            },
-            &mut effects,
-        );
+        node.adopt_term(term, &mut effects);
         return effects;
     }
     if term != node.current_term || node.role != Role::Candidate || !granted {
@@ -222,14 +217,14 @@ fn maybe_become_leader(node: &mut Node) -> Vec<Effect> {
     node.role = Role::Leader;
     node.votes.clear();
     node.match_index_self = node.durable.last_index;
-    node.next_index.clear();
-    node.match_index.clear();
+    node.incoming = None;
+    let mut effects = Vec::new();
+    node.clear_leader_state(&mut effects);
     let next = Index(node.log.last_index().0.saturating_add(1));
     for &peer in &node.peers {
         node.next_index.insert(peer, next);
         node.match_index.insert(peer, Index(0));
     }
-    let mut effects = Vec::new();
     Node::cancel_election(&mut effects);
     if !node.is_mutant(Mutant::NoLeaderNoop) {
         node.log.append(LogEntry {
@@ -237,6 +232,7 @@ fn maybe_become_leader(node: &mut Node) -> Vec<Effect> {
             payload: LogPayload::NoOp,
         });
         let from = node.log.last_index();
+        node.noop_index = from;
         node.persist(
             PersistSpec {
                 meta: false,
@@ -247,7 +243,7 @@ fn maybe_become_leader(node: &mut Node) -> Vec<Effect> {
             &mut effects,
         );
     }
-    replication::replicate_all(node, &mut effects);
+    replication::start_round(node, &mut effects);
     Node::arm_heartbeat(&mut effects);
     effects
 }
@@ -364,5 +360,78 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    fn arms_election(effects: &[Effect]) -> bool {
+        let is_armed =
+            |e: &Effect| matches!(e, Effect::ArmTimer { id, .. } if *id == TIMER_ELECTION);
+        effects.iter().any(is_armed)
+    }
+
+    fn receive(node: &mut Node, msg: Message) -> Vec<Effect> {
+        let from = NodeId(1);
+        node.step(Event::MessageReceived { from, msg })
+    }
+
+    /// Only a granted vote or the current leader may delay a node's own campaign. A candidate
+    /// that nobody can vote for would otherwise hold back the one that can win.
+    #[test]
+    fn a_higher_term_alone_does_not_reset_the_election_timer() {
+        let mut node = Node::new(NodeId(0), vec![NodeId(1), NodeId(2)]);
+        node.step(Event::Recover { durable: vec![] });
+        let entry = LogEntry {
+            term: Term(1),
+            payload: LogPayload::NoOp,
+        };
+        let append = |term, entries| Message::AppendEntries {
+            term: Term(term),
+            prev_index: Index(0),
+            prev_term: Term(0),
+            entries,
+            leader_commit: Index(0),
+            round: 1,
+        };
+        assert!(arms_election(&receive(&mut node, append(1, vec![entry]))));
+        let vote = |term, last| Message::RequestVote {
+            term: Term(term),
+            last_log_index: Index(last),
+            last_log_term: Term(last),
+        };
+        assert!(!arms_election(&receive(&mut node, vote(2, 0))));
+        assert_eq!(node.current_term(), Term(2));
+        assert!(arms_election(&receive(&mut node, vote(3, 1))));
+        let refused = Message::RequestVoteResp {
+            term: Term(4),
+            granted: false,
+        };
+        assert!(!arms_election(&receive(&mut node, refused)));
+        assert_eq!(node.current_term(), Term(4));
+        assert!(arms_election(&receive(&mut node, append(5, vec![]))));
+    }
+
+    /// Its own timer was cancelled when it won.
+    #[test]
+    fn a_leader_that_steps_down_gets_an_election_timer() {
+        let mut node = Node::new(NodeId(0), vec![NodeId(1), NodeId(2)]);
+        node.step(Event::Recover { durable: vec![] });
+        let campaign = node.step(Event::TimerFired {
+            timer: TIMER_ELECTION,
+        });
+        for id in fsync_ids(&campaign) {
+            node.step(Event::IoComplete { id, result: Ok(()) });
+        }
+        let vote = Message::RequestVoteResp {
+            term: Term(1),
+            granted: true,
+        };
+        receive(&mut node, vote);
+        assert_eq!(node.role(), Role::Leader);
+        let refused = Message::RequestVote {
+            term: Term(2),
+            last_log_index: Index(0),
+            last_log_term: Term(0),
+        };
+        assert!(arms_election(&receive(&mut node, refused)));
+        assert_eq!(node.role(), Role::Follower);
     }
 }
