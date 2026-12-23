@@ -156,10 +156,17 @@ src/
     log.rs               # append-only log + matching
     election.rs          # timeouts, votes, role
     replication.rs       # AppendEntries, nextIndex, matchIndex, commit rule
+    base.rs              # when to build a base, taking one into use, sending and receiving one
   kv/
-    machine.rs           # apply(entry) -> response; idempotency table
+    machine.rs           # apply(entry) -> response; client sessions
+    store.rs             # rows in three layers: tail, frozen tail, base
   wal/
     record.rs            # length + crc32 + payload (used by both sim and node)
+  base/
+    mod.rs               # one immutable file of sorted rows, sessions and hashed blocks; BaseOp
+    build.rs             # old base + newer rows -> new file
+    check.rs             # reads a new file back; shares no merge code with build.rs
+  sha256.rs              # block names and trace digests
   codec.rs               # deterministic binary encoding for messages and WAL
 ```
 
@@ -173,6 +180,8 @@ src/
   scheduler.rs           # min-heap keyed by (Timestamp, Seq)
   net.rs                 # delay/loss/dup/reorder/partition
   disk.rs                # per-node buffer + durable watermark + fault knobs
+  bases.rs               # simulated base files and their faults
+  model.rs               # the checker's own state machine and base file reader
   cluster.rs             # N nodes, dispatch Event to Node::step, interpret Effects
   trace.rs               # structured events; SHA-256; dump on failure
   check.rs               # five Raft safety properties
@@ -200,7 +209,7 @@ Properties:
 
 Timers are `ArmTimer { kind }`. The **interpreter** picks duration and deadline. Protocol code never computes an absolute timestamp.
 
-Apply happens **inside** `step` when `commitIndex` advances. There is no `Effect::Apply`. The harness snapshots `last_applied` after `step` for checkers and the trace.
+Apply happens **inside** `step` when `commitIndex` advances. There is no `Effect::Apply`. The harness snapshots `last_applied` after `step` for checkers and the trace. One step applies at most `Limits::max_batch_bytes` of entries. If more is committed, as after a restart, `TimerKind::Apply` goes on with it, so that a leader with a long log still sends heartbeats. Reads wait for `last_applied`, so they never see the part in between.
 
 ### Events (world → node)
 
@@ -211,6 +220,8 @@ enum Event {
     TimerFired { timer: TimerId },
     MessageReceived { from: NodeId, msg: Message },
     IoComplete { id: IoId, result: Result<(), IoError> },
+    BaseDone { id: IoId, result: Result<BaseOut, BaseError> },     // completes BaseSubmit
+    BlockRead { read: IoId, result: Result<Vec<u8>, IoError> },    // completes ReadBlock
     Recover { durable: Vec<u8> },   // durable WAL prefix after crash
     ClientRequest { req: ClientReq },
 }
@@ -218,7 +229,7 @@ enum Event {
 struct ClientReq {
     client: ClientId,
     request: RequestId,
-    cmd: Cmd,                   // Get | Put | ...
+    cmd: Cmd,                   // Get | OpenSession | Put { session, .. }. A Get never enters the log
 }
 ```
 
@@ -237,17 +248,23 @@ What a node asks the world to do:
 enum Effect {
     Send { to: NodeId, msg: Message },
     IoSubmit { id: IoId, op: IoOp },
+    BaseSubmit { id: IoId, op: BaseOp },   // work on base files, one at a time, in order
+    ReadBlock { read: IoId, root: Hash, name: Hash, offset: u64, len: u32, source: BlockSource },
+    DropBases { keep: Option<Hash> },      // delete every other base file; not answered
+    Discard(Discarded),                    // entries and rows no longer needed; freeing them takes long
     ArmTimer { id: TimerId, kind: TimerKind },
     CancelTimer { id: TimerId },
     Reply { to: ClientId, request: RequestId, resp: ClientResp },
     Halt,  // disk failed: drop outstanding I/O, restart with Recover (ADR-0003)
 }
 
-enum TimerKind { Election, Heartbeat }
+enum TimerKind { Election, Heartbeat, BaseRetry, Apply }
 
 enum IoOp {
     Append { bytes: Vec<u8> },  // one or more complete WAL records, emission order
     Fsync,
+    Replace { wal: NewWal },    // the whole WAL, atomically; durable when it completes.
+                                // Shares its entries with the log. The interpreter encodes them
 }
 
 struct IoId {
@@ -291,6 +308,51 @@ Effect: [ IoSubmit(Append Entry), Send(AppendEntries) ... ]
 
 That is legal. What is **not** legal: the leader counting itself toward `matchIndex` / commit before its own append's `IoComplete(Ok)`.
 
+### Walkthrough: a read (ReadIndex, no log entry)
+
+```text
+Event:  ClientRequest(Get k)
+Effect: [ Send(AppendEntries { round: r }) to every follower ]
+        remember (k, read_index = max(commitIndex, index of this term's no-op), r)
+
+Event:  MessageReceived(AppendEntriesResp { term: same, round >= r }) from a majority with us
+        and lastApplied >= read_index
+Effect: [ Reply(value of k) ]
+```
+
+Every `AppendEntries` carries the leader's `round`, and every answer echoes it, failed log matches and answers that waited for an fsync included. An answer to round `r` proves that the follower was still in this term after the round started, so no later leader existed when the read arrived. Reads that arrive while a round is unconfirmed share the next one. On loss of leadership, and on `Halt`, waiting reads are answered `NotLeader`.
+
+### Bounded replication
+
+- One `AppendEntries` holds at most `Limits::max_batch_bytes` (1 MiB) of encoded entries, or one larger entry.
+- A follower owes an answer to at most one entry-carrying `AppendEntries`. While it does, it gets only empty messages for read rounds. A heartbeat assumes the batch was lost and sends it again.
+- A leader keeps at most `Limits::max_waiting` (1,024) requests waiting and answers `Busy` beyond that. `Busy` means not executed.
+
+- A follower that rejects an `AppendEntries` says how far the logs may agree: the end of its log, or the entry before the term that differs. The leader goes there at once instead of one entry back per round trip.
+
+### Bases: the log is cut, the state is not lost
+
+[ADR-0005](adr/0005-truth-check-hint.md) sections 4 to 7. The state machine has three layers: rows written since the last freeze, frozen rows that a build is merging, and the base, an immutable file of sorted rows in blocks. Every block is named by its SHA-256 in the head of the file, and the SHA-256 of the head is the root, which names the file.
+
+```text
+Enough was applied (Limits::build_bytes, 64 MiB)
+Effect: BaseSubmit(Build)            freeze the rows, write the new file
+Effect: BaseSubmit(Sync)             fsync, rename to the root, sync the directory
+Effect: BaseSubmit(Check)            read it all back, compare with what it was built from
+Effect: IoSubmit(Replace)            new WAL = Meta, BaseRef { index, term, root }, later entries
+then    cut the log in memory, use the new base, DropBases { keep: root }
+```
+
+Each step waits for the completion of the one before. A crash finds the old WAL or the new one, and the base that it names is there. A failed `Build`, `Sync` or `Check` is counted, its file is deleted at once (a full disk needs the room for the WAL), and `TimerKind::BaseRetry` tries again from the same frozen rows. The leader answers writes `Busy` once the rows since the base pass four times the threshold.
+
+`BaseOp::run` does every operation, in the protocol crate, against the small trait `BaseFiles`. An interpreter only supplies the files. It may run base operations on another thread, one at a time and in order, next to the WAL and to `ReadBlock`.
+
+**Reads.** A read that needs a block emits `ReadBlock` and waits. `step` checks the bytes against the name. If the base changed meanwhile, the lookup starts again.
+
+**Hints.** `ReadBlock` asks `BlockSource::Hint` first, then `BlockSource::Disk`. A hint may be wrong, slow or gone: an answer that does not match the name, an error, or silence until the next heartbeat all send the read to disk. They are counted (`hint_refused`, `hint_absent`) and never count as damage. A block that was read from disk and matched is offered back (`OfferHint`). In the simulator the hint of a node is honest or lies in nine ways (`chronos-sim/src/hints.rs`), and in about a third of the runs every node's hint lies.
+
+**No usable base.** After `Recover`, a node reads the head of its base before it may campaign. If the head or a block does not match its name, the base is damaged: the node steps down, never campaigns, never answers reads, and says so in `AppendEntriesResp::needs_base`. It still votes and acknowledges entries. The leader sends its base in pieces (`InstallBase`, answered by `InstallBaseResp { received }`), and builds a newer one first if its own is older than what the follower needs. A follower whose next entry was cut gets the base in the same way. A received base goes through the same steps from `Sync` on. While its WAL is being replaced the node ignores `AppendEntries`, because the log in memory still belongs to the old WAL.
+
 ### Persist-before-send (narrow, checkable)
 
 A `Send` in the same effect batch as an `IoSubmit` is **legal** for log replication. The load-bearing invariants (sofa-jraft class):
@@ -314,13 +376,13 @@ Node state includes `in_flight: BTreeMap<IoId, InFlight>` and `durable: PersistC
 - If the log was cut since submit (`log_gen` differs), the log part of the cookie is void.
 - An `AppendEntries` ack is sent only if the log generation and the term are both unchanged. The leader resends, so a dropped ack costs one heartbeat.
 
-`Node::truncate_log` is the only way to cut the log outside recovery. It lowers `durable`, bumps `log_gen`, and drops clients waiting on a cut entry.
+`Node::truncate_log` is the only way to drop the end of the log outside recovery, apart from a received base that replaces a log it does not match. It lowers `durable`, bumps `log_gen`, and drops clients waiting on a cut entry.
 
 The checker does **not** trust `durable`. It replays the durable bytes of the simulated disk and compares those with the outgoing vote or ack ([ADR-0004](adr/0004-disk-truth-oracle.md)).
 
 ### Disk errors stop the node
 
-Any `IoComplete(Err)` makes `step` answer every waiting client `Io` (outcome unknown), emit `Effect::Halt`, and ignore everything except `Event::Recover`. The disk itself also stops: after its first error every later operation fails and changes nothing until the node restarts ([ADR-0003](adr/0003-fail-stop-disk.md)).
+Any `IoComplete(Err)` makes `step` answer every waiting client `Io` (outcome unknown), emit `Effect::Halt`, and ignore everything except `Event::Recover`. The disk itself also stops: after its first error every later operation fails and changes nothing until the node restarts ([ADR-0003](adr/0003-fail-stop-disk.md)). Base files are the exception. An error there does not stop anything, because the WAL still holds what the new base was meant to replace.
 
 ### Why not synchronous `Disk::write() -> Result`
 
@@ -348,7 +410,7 @@ Phase 1 (trivial WAL KV) already uses submit/complete, so the toy store teaches 
 | **Numbers** | No `f64` in protocol or in scheduled times. Delays are integer nanoseconds. |
 | **Encoding** | Hand-rolled little-endian length-prefixed binary. No JSON. No `serde`. Codec must be identical on Windows/Linux. |
 
-Production entropy (`getrandom`) and production time (`SystemTime`) live only in `chronos-node`. The node interpreter turns `ArmTimer { kind: Election }` into an OS deadline using its own RNG / config range — same contract, different entropy source.
+Production entropy (the seeds `std` gives its hash maps) and production time (`Instant`) live only in `chronos-node`. The node interpreter turns `ArmTimer { kind: Election }` into an OS deadline using its own RNG / config range, same contract, different entropy source.
 
 ### Scheduler fairness
 
@@ -401,7 +463,9 @@ Per node:
 | Operation | Behavior |
 |-----------|----------|
 | `Append` | Mutates `bytes` immediately, **in emission order**. Does **not** move `durable_len`. Two `Append`s from one `step` are never reordered on that node's byte buffer |
-| `Fsync` | Submitted against a **length-at-submit** snapshot `sync_len`. On `Ok`, `durable_len = max(durable_len, sync_len)`. A write issued after that fsync was submitted cannot sneak into it |
+| `Fsync` | Submitted against a **length-at-submit** snapshot. On `Ok`, `durable_len` rises to it. A write issued after that fsync was submitted cannot sneak into it |
+| `Replace` | Changes the file at once. Until it completes, a crash may bring the old file back. An fsync of the old file that completes late says nothing about the new one |
+| Base files | A synced file is durable when `Sync` completes. Before that a crash leaves it missing, cut short or whole |
 | Completions | `Append`, `Fsync`, and `Send` completions **may** be delayed and reordered relative to each other — that is the interleaving we test |
 
 **Crash (honest durable prefix + torn suffix):**
@@ -410,9 +474,9 @@ Per node:
 2. Replace `bytes[durable_len..]` with a seed-chosen prefix of the in-flight `Append`s that had been applied to the buffer (0..=full pending tail). That prefix may end mid-record. This is the **torn tail**. It is **not** an fsync-lie: `durable_len` still means "fsync succeeded."
 3. Drop in-flight I/O. Deliver `Recover`.
 
-**Recover:** scan records from offset 0. Stop at first header that does not fit, or whose CRC fails. Truncate `bytes` (and `durable_len` if needed) to the end of the last good record. Then replay records into volatile Raft/KV state.
+**Recover:** scan records from offset 0. A record whose CRC is right but that cannot be decoded is refused: the node does not start and the file stays as it is. Otherwise stop at first header that does not fit, or whose CRC fails. Truncate `bytes` (and `durable_len` if needed) to the end of the last good record. Then replay records into volatile Raft/KV state.
 
-**Never in-place overwrite.** `(currentTerm, votedFor)` is a `Meta` record appended to the same WAL, not a separately-seeked header. Last `Meta` on recover wins. Log entries are `Entry` records.
+**Never in-place overwrite.** `(currentTerm, votedFor)` is a `Meta` record appended to the same WAL, not a separately-seeked header. Last `Meta` on recover wins. Log entries are `Entry` records. A `BaseRef` record says which base covers the start of the log. It only occurs right after the first `Meta`, because the whole WAL is replaced to write it.
 
 ### WAL record layout
 
@@ -435,6 +499,10 @@ All seed-driven, all recorded on the trace:
 | Torn suffix past `durable_len` | on | in-flight append prefix; CRC truncates |
 | Fail fsync with Err | on | the disk stops, the node halts and restarts |
 | Fail append with Err | on | same |
+| Fail a write or sync of a base file | on | the build fails and is tried again |
+| Wrong base with matching names | on | a build that lost a row or changed a session; the check refuses it |
+| Slow builds | on | about as long as an election |
+| Damage a base in use: a block, the head, or the whole file | on, for a minority of nodes | the node needs another node's base |
 | Fail fsync with Ok but do not advance durable_len | **off** | lying firmware; needs PAR |
 | Bitrot inside a durable record | off | needs replica repair |
 | Misdirected write | off | PAR |
@@ -451,14 +519,13 @@ Client -> (client_id, request_id, cmd) -> log entry -> replicate -> commit -> ap
 
 | Concern | Rule |
 |---------|------|
-| Log payload | Opaque bytes plus the idempotency key |
-| KV apply | If `request_id` already in that client's table, return the stored response (no second mutation). DDIA exactly-once semantics |
-| Idempotency table | **State-machine state** inside `kv/machine.rs`. Updated only during apply. Covered by State Machine Safety. Unbounded in v1; bound sim length instead of inventing snapshots |
-| Reads (v1) | **Log entries.** Serving `Get` from leader memory without read-index will fail linearizability under a deposed leader. Read-index is a later extension |
+| Log payload | `NoOp`, `OpenSession`, or `Put` with its session and request number. There is no payload for a read |
+| KV apply | If the session has seen the request number, answer the original result (no second mutation). DDIA exactly-once semantics. The state machine alone decides this, so a retry is one more log entry |
+| Sessions | **State-machine state** inside `kv/machine.rs`. Per session: the highest number and a 64-bit window below it. A number more than 63 below the highest, or an unknown session, is `Expired` (outcome unknown). At most `Limits::max_sessions` (10,000); the least recently used one goes, judged by log index. Every node needs the same limit. Covered by State Machine Safety |
+| Reads | **Not log entries.** The leader answers from its state machine after a round and its no-op ([walkthrough](#walkthrough-a-read-readindex-no-log-entry)). Serving `Get` without either one fails linearizability; both are planted bugs |
 | New leader | Appends a **no-op** (or equivalent current-term entry) before committing old-term entries. Figure 8 is a checker case |
-| Membership | Static cluster in v1. No membership change, no snapshots, no log compaction. Bound sim length so logs stay small |
-
-Snapshots later must not change `step`'s Event/Effect vocabulary except by adding variants.
+| Membership | Static cluster in v1. No membership change |
+| Log | Holds only the entries after the [base](#bases-the-log-is-cut-the-state-is-not-lost). A recovered node starts with `commitIndex = lastApplied` at the index of its base |
 
 ---
 
@@ -474,12 +541,16 @@ After each event, inspect all nodes' in-memory logs and roles:
 2. **Leader Append-Only** — leaders never overwrite or delete entries in their own log
 3. **Log Matching** — if two logs share index+term, all preceding entries match
 4. **Leader Completeness** — committed entries in term T appear in every later-term leader
-5. **State Machine Safety** — applied[index] unique across nodes, including the KV idempotency table
+5. **State Machine Safety**: applied[index] unique across nodes, including the KV sessions
+
+A log that was cut is not a blind spot: the checker keeps every applied entry and uses its own copy where a base has replaced the log.
 
 **Engineering invariants** (catch bugs earlier):
 
 - Persist-before-send / persist-before-ack (durable **bytes** vs outgoing vote/grant/AE-success, including the term and the exact entries)
 - A leader commits an index only when a majority of disks hold that exact log prefix (`CommitNotDurable`)
+- A durable WAL names only a base that the same disk durably holds, and the log starts exactly there (`BaseNotDurable`)
+- Every base a node starts to use has the rows, sessions, index and term that the applied entries give (`BaseMismatch`). The checker reads the file with its own reader and compares it with its own state machine (`model.rs`)
 - `commitIndex` never decreases
 - A leader only counts replicas to commit entries with `entry.term == currentTerm`
 - A leader does not advance its own `matchIndex[self]` for an entry until the corresponding `Fsync` has `IoComplete(Ok)`
@@ -490,9 +561,11 @@ Simulated clients record `{op, invoke (time, seq), complete (time, seq), result}
 
 Happens-before is `(time, seq)`, not timestamp alone. At end (and on failure), check linearizability against a sequential map spec (Porcupine algorithm; small version for a register/map — state space is the map).
 
-A retry with the same `(client, request)` is another attempt at the same operation. The operation fails only if every attempt definitely failed (`NotLeader`, `Invalid`).
+A retry with the same `(client, request)` is another attempt at the same operation. The operation fails only if every attempt definitely failed (`NotLeader`, `Busy`, `Invalid`).
 
-Failed/unknown ops (timeout after possible apply, `Io`) stay in the history as incomplete. An unmatched `Reply` is a recorder error, not a silent drop.
+Each key is searched on its own, because a history is linearizable exactly when the history of every key is. Unanswered writes whose value no read returned are left out: they cannot change the verdict.
+
+Failed/unknown ops (timeout after possible apply, `Io`, `Expired`) stay in the history as incomplete. An unmatched `Reply` is a recorder error, not a silent drop.
 
 **Do not** implement linearizability by comparing all KV maps every tick — partitions make them legally diverge on uncommitted data.
 
@@ -502,7 +575,7 @@ If a majority remains fully connected for `T_ns = 10 * max_election_timeout` wit
 
 If that premise is false (window not elapsed, or no connected majority), the implication is vacuously true — do not fail. **Never enable this in a run that injects permanent partitions.**
 
-**Quiet period (swarm).** Every swarm run ends with `quiet_ns = 10 * max_election_timeout` in which all faults stop, partitions heal, and dead nodes restart. Then every key the run touched is read through the log. An unanswered read is a `Liveness` failure. Its value also feeds linearizability, so a lost acknowledged write shows up here. Delays are capped at 1 ms in this period, so repeated split votes cannot look like a liveness bug.
+**Quiet period (swarm).** Every swarm run ends with `quiet_ns = 10 * max_election_timeout` in which all faults stop, partitions heal, and dead nodes restart. Then one key is written, which proves the cluster still commits, and every key the run touched is read. An unanswered request is a `Liveness` failure, and so is a node that has not caught up by the end or still has a base it knows to be damaged. If a base was damaged, the period is three times as long and the client asks three times, because its read may be the first to find the damage. A read's value also feeds linearizability, so a lost acknowledged write shows up here. Delays are capped at 1 ms in this period, so repeated split votes cannot look like a liveness bug.
 
 ---
 
@@ -520,7 +593,13 @@ seed → PRNG → swarm config → run → check → (on fail) trace + minimize
 
 **Trace hash:** SHA-256 of the concatenation of little-endian encoded `TraceRecord`s. No wall clock, hostname, path, or `std::hash::Hasher` (toolchain-unstable). Same seed + same commit ⇒ same digest on Windows and Linux.
 
-**Clients.** 75% of requests go to the leader of the moment, the rest to a random node. 25% are sent again later with the same request id.
+**Clients.** 75% of requests go to the node a client last knew if it still believes it leads, else to the leader of the moment. The rest go to a random node. 25% are sent again later with the same request id. Every written value is unique. A client opens its sessions through the protocol, sends `OpenSession` again until it is answered, and holds its writes until then.
+
+**Isolation.** Half of the brutal runs cut one node off from all others. Single cut links do not produce stale reads: a deposed leader hears of its successor through another node.
+
+**Low limits.** A quarter of the runs use small `Limits`, so batching, `Busy` and session eviction are reached. Their clients also open more sessions and skip request numbers, which reaches `Expired`. The quiet period uses the production limits, except for the number of sessions, which is replicated state.
+
+**Bases.** 60% of the runs build a base after a few writes, with tiny blocks and pieces. Half of those damage the bases of a minority of nodes, and most of them spoil some builds. `--coverage` prints how many bases were built, received, refused and found damaged. A test fails if that stops happening.
 
 **Minimizer delays.** Candidates run with default delays first, because that result replays from its atoms alone. If nothing shrinks, they run with the recorded delays.
 
@@ -536,14 +615,28 @@ seed → PRNG → swarm config → run → check → (on fail) trace + minimize
 
 | Effect | Production interpreter |
 |--------|------------------------|
-| `Send` | Write on length-prefixed TCP (or later QUIC; do not care in v1) |
-| `IoSubmit` | `pwrite` / `FlushFileBuffers` (Windows) / `fdatasync` (Linux). Same WAL record format |
-| `ArmTimer` | OS timer or local wheel keyed off `SystemTime` — **only here** |
-| Completions | Become `Event`s on a single-threaded loop (`mio` or simple `select`) |
+| `Send` | A frame `[len][crc32][message]` on the TCP link to that node. A full queue or a broken link drops it: Raft sends again |
+| `IoSubmit` | A thread that takes all waiting work, appends it, syncs once (`fdatasync`, `FlushFileBuffers` on Windows) and then reports all of it. Same WAL record format. `Replace` encodes the new file record by record, syncs it and renames it over the old one |
+| `BaseSubmit`, `DropBases`, `Discard` | A second thread. Files in `<wal>.bases/`, one per root, through `BaseFiles`. A new file is synced every 1 MiB, or the WAL would wait for all of it |
+| `ReadBlock` | `Hint`: a RAM cache with a byte limit, asked at once. `Disk`: a third thread, so that a read does not wait for a build |
+| `ArmTimer` | A deadline by `Instant` (never `SystemTime`) that the loop sleeps until |
+| `Reply` | A frame to the client. One that does not read its answers is disconnected |
+| `Halt` | The process ends with exit code 1. Whoever started it starts it again (ADR-0003) |
+| Completions | Become `Event`s in the queue of the one thread that owns the `Node` and calls `step` |
 
-Election duration still comes from a range in the node interpreter, not from protocol code. Still no thread-per-node inside the protocol.
+The election timeout still comes from a range in the node interpreter (`--election-ms`, and up to twice that), not from protocol code. A heartbeat is a sixth of it.
 
-v1 production can be "single process, three nodes, real sockets" for a demo. Multi-machine is the same binary.
+Whatever happened first is handled first: a timer that is due waits for the messages from other nodes that came before it was. After a long step, a heartbeat that came in time still stops the election. No step takes longer for a longer log: with 1,000,000 entries, the longest one after the start took 28 ms.
+
+Every queue has a limit in bytes. Messages from other nodes have a queue of their own, and are taken before those of clients. While the WAL is 4,096 operations or 64 MiB behind, the loop takes no client requests, and their sockets wait. It still takes messages, or a node that replaces a large WAL would miss heartbeats and start elections. A length is checked before memory is set aside for it: 1 MiB for a client's request, 1 KiB more for a message.
+
+Each node opens one connection to every other node and only sends on it. It pings it twice a second and drops it if no answer comes within a second.
+
+The file `owner` in the data directory names the node and all members of its cluster. A node that is started with another `--id` or other `--peer`s refuses to use the directory, because the votes and entries in it are promises of one node to those others.
+
+There is no authentication and no encryption, and the default addresses are loopback. Anybody who reaches the ports can read, write and vote: use a private network.
+
+The end-to-end test (`crates/chronos-node/tests/cluster.rs`) runs three processes behind proxies. It needs its own linearizability checker, because this crate must not depend on `chronos-sim` and the checker there stops at 64 operations. `chronos-sim/tests/register_checker.rs` compares the two.
 
 ---
 
@@ -582,11 +675,11 @@ Changing any row after Phase 3 is a rewrite.
 | D4 | Tickless `u64` ns; heap key `(time, global seq)` | Integer ticks + shuffle; per-node seq; PRNG among ties | TB already paid the tick rewrite. Per-node seq biases by `NodeId`. |
 | D5 | Three crates | One crate "for now" | Sim will import `std::net` "just in a test" and poison protocol. |
 | D6 | BTreeMap/BTreeSet/Vec in protocol **and** sim | Deterministic hasher; ban HashMap only in protocol | Sim iteration (net, disk, check, trace) is what D13 hashes. Hasher is easy to forget. |
-| D7 | Get via log in v1 | Leader memory reads | False linearizability failures and a fake "DST found a bug." |
-| D8 | Idempotency keys on every client op; table is SM state | Retry without keys; table as a side cache | "Bug" is the client protocol, not Raft. Divergent tables break State Machine Safety. |
+| D7 | Get by ReadIndex, no log entry ([ADR-0005](adr/0005-truth-check-hint.md) replaced Get via log) | Leader memory reads | False linearizability failures and a fake "DST found a bug." |
+| D8 | Sessions and request numbers on every write; they are SM state ([ADR-0005](adr/0005-truth-check-hint.md) replaced the unbounded table) | Retry without numbers; table as a side cache | "Bug" is the client protocol, not Raft. Divergent tables break State Machine Safety. |
 | D9 | Checksummed append-only WAL from Phase 1; torn suffix is past `durable_len` | Raw byte buffer; torn write by shrinking `durable_len` | Format change later. Shrinking `durable_len` is an fsync-lie (D10). |
 | D10 | Fsync-lie off by default | Always-on firmware lies | "Discovers" that paper Raft is unsafe (known). Pollutes Phase 7. |
-| D11 | Static membership, no snapshots | Full Raft | Membership is a second protocol. Snapshots can wait until logs hurt. |
+| D11 | Static membership. The log is cut behind a checked base ([ADR-0005](adr/0005-truth-check-hint.md) replaced "no snapshots") | Full Raft | Membership is a second protocol. |
 | D12 | Two checkers; apply inside `step` | Invariants only; optional `Effect::Apply` | KV can be wrong while Raft looks perfect. Optional Apply splits the oracle. |
 | D13 | SHA-256 of encoded `TraceRecord`s as CI oracle | Eyeball logs; `std::hash::Hasher` | Hasher is toolchain-unstable. Host fields make Windows ≠ Linux. |
 | D14 | Little-endian `[len][crc32(len\|\|payload)][payload]` | serde JSON / bincode; CRC over payload only | JSON object order; torn `len` is silent if CRC ignores it. |
@@ -600,8 +693,7 @@ Changing any row after Phase 3 is a rewrite.
 
 - Byzantine nodes
 - Dynamic cluster membership
-- Snapshots / log compaction
-- Linearizable reads without going through the log
+- Reads from followers
 - Multi-datacenter / true clock drift
 - Performance optimization of the production node
 - A custom hypervisor

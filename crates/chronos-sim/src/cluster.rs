@@ -6,13 +6,16 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use chronos_protocol::{
-    ClientId, ClientReq, ClientResp, Cmd, Effect, Event, IoError, IoId, IoOp, Message, MsgId,
-    Mutant, Node, NodeId, RequestId, Role, Term, TimerId, TimerKind, Timestamp,
+    BaseFiles, BaseOp, BlockSource, ClientId, ClientReq, ClientResp, Cmd, Counters, Effect, Event,
+    Hash, IoError, IoId, IoOp, Limits, Message, MsgId, Mutant, Node, NodeId, RequestId, Role,
+    SessionId, Term, TimerId, TimerKind, Timestamp,
 };
 
+use crate::bases::BaseFault;
 use crate::check::{majority_fully_connected, CheckFail, CheckName, CheckView, Checker, NodeSnap};
 use crate::disk::SimDisk;
 use crate::fuzz::FaultConfig;
+use crate::hints::{SimHint, Truth, HINT_FAULTS};
 use crate::history::History;
 use crate::net::{Delivery, DropRule, SendOutcome, SimNet};
 use crate::rng::Rng;
@@ -64,6 +67,14 @@ pub struct SimConfig {
     /// Bit `i` set: node `i` nacks every matching AppendEntries. Set only a minority, or
     /// nothing can ever commit.
     pub buggify_reject_ok_ae: u8,
+    /// Protocol limits of every node until `max_ns`. The quiet period uses the production ones.
+    pub limits: Limits,
+    /// Extra time that building a base and checking it take.
+    pub slow_build_ns: u64,
+    /// Bit `i` set: the hint of node `i` lies, in the quiet period too. The others are honest.
+    pub hint_liars: u8,
+    /// Bit `k` set: lying hints use `HintFault::ALL[k]`.
+    pub hint_faults: u16,
     pub record_roles: bool,
     pub check_safety: bool,
     pub check_engineering: bool,
@@ -94,6 +105,10 @@ impl Default for SimConfig {
             buggify_fsync_extra_ns: 0,
             buggify_election_edge_max: false,
             buggify_reject_ok_ae: 0,
+            limits: Limits::default(),
+            slow_build_ns: 0,
+            hint_liars: 0,
+            hint_faults: 0,
             record_roles: false,
             check_safety: true,
             check_engineering: true,
@@ -123,6 +138,18 @@ impl SimConfig {
 /// every nack, so a zero-delay network would loop forever at one timestamp.
 const SCHEDULE_MIN_SEND_NS: u64 = 1_000_000;
 
+/// Time until a node tries a failed base build again.
+const BASE_RETRY_NS: u64 = 200_000_000;
+/// Longer than a real node waits, so that messages, reads and crashes come in between.
+const APPLY_NS: u64 = 3_000_000;
+
+/// Which queue of `ReplayBook::io_delay` an operation uses.
+const IO_WAL: u8 = 0;
+const IO_WAL_SYNC: u8 = 1;
+const IO_BASE: u8 = 2;
+const IO_BLOCK: u8 = 3;
+const IO_HINT: u8 = 4;
+
 /// Gap between the default election timeouts of neighbouring node ids.
 const ELECTION_STAGGER_NS: u64 = 20_000_000;
 
@@ -130,8 +157,11 @@ const ELECTION_STAGGER_NS: u64 = 20_000_000;
 /// timeouts, so split votes cannot last and be mistaken for a liveness bug.
 const QUIET_DELAY_NS: u64 = 1_000_000;
 
-/// Client id of the reads in the quiet period. The swarm's own clients are 1 and 2.
+/// Client id of the quiet period. The swarm's own clients are 1 and 2.
 const QUIET_CLIENT: ClientId = ClientId(0);
+
+/// Written in the quiet period. No other client uses it.
+const QUIET_KEY: &[u8] = b"quiet";
 
 /// Content-addressed send identity. Not `MsgId` (that is an enqueue ordinal).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -199,7 +229,7 @@ pub struct ObservedSchedule {
 /// Computes a deterministic SHA-256 hash for a given message's encoded representation.
 fn message_hash(msg: &Message) -> [u8; 32] {
     let bytes = msg.encode().unwrap_or_else(|| vec![255]);
-    crate::trace::sha256(&bytes)
+    chronos_protocol::sha256::sha256(&bytes)
 }
 
 /// Generates a `SendKey` identity from a message and its source/destination.
@@ -241,6 +271,7 @@ pub struct Cluster {
     sched: Scheduler,
     nodes: Vec<Node>,
     disks: Vec<SimDisk>,
+    hints: Vec<SimHint>,
     net: SimNet,
     trace: Trace,
     timer_gen: BTreeMap<(NodeId, TimerId), u64>,
@@ -262,10 +293,20 @@ pub struct Cluster {
     event_seq: u64,
     dup_sends: u64,
     torn_applied: bool,
+    /// Sums over every life of every node.
+    base_counters: Counters,
+    /// How often hints lied, by fault.
+    hint_lies: [u64; HINT_FAULTS],
+    /// A `BaseFault` hit a base in use.
+    base_damaged: bool,
     policy: DrainPolicy,
     observed: ObservedSchedule,
     /// Sends so far per content, for `DeliveryToken::nth`.
     send_seen: BTreeMap<SendKey, u32>,
+    /// What every client has learned, by the request id of its `OpenSession`.
+    sessions: BTreeMap<(ClientId, RequestId), SessionId>,
+    /// Requests whose client is still waiting for its session.
+    held: Vec<WorldEvent>,
     /// Set for the fault-free period after `max_ns`.
     quiet: bool,
 }
@@ -280,6 +321,7 @@ impl Cluster {
             sched: Scheduler::new(),
             nodes: (0..cfg.n).map(|i| make_node(NodeId(i), cfg.n)).collect(),
             disks: (0..n).map(|_| SimDisk::new()).collect(),
+            hints: (0..n).map(|_| SimHint::default()).collect(),
             trace: Trace::new(),
             timer_gen: BTreeMap::new(),
             life: vec![0; n],
@@ -292,7 +334,7 @@ impl Cluster {
             role_log: Vec::new(),
             drop_rules: Vec::new(),
             applied_io: Vec::new(),
-            checker: Checker::new(),
+            checker: Checker::with_max_sessions(cfg.limits.max_sessions),
             history: History::new(),
             check_fail: None,
             mutants: vec![None; n],
@@ -300,9 +342,14 @@ impl Cluster {
             event_seq: 0,
             dup_sends: 0,
             torn_applied: false,
+            base_counters: Counters::default(),
+            hint_lies: [0; HINT_FAULTS],
+            base_damaged: false,
             policy: DrainPolicy::Swarm,
             observed: ObservedSchedule::default(),
             send_seen: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            held: Vec::new(),
             quiet: false,
             cfg,
         };
@@ -312,6 +359,7 @@ impl Cluster {
         for i in 0..n {
             let nack = cluster.rejects(i);
             cluster.nodes[i].set_reject_ok_ae(nack);
+            cluster.nodes[i].set_limits(cluster.cfg.limits);
         }
         cluster
     }
@@ -349,6 +397,16 @@ impl Cluster {
     /// Returns whether any node applied a torn suffix during recovery.
     pub fn torn_applied(&self) -> bool {
         self.torn_applied
+    }
+
+    /// What all nodes together did with bases.
+    pub fn base_counters(&self) -> Counters {
+        self.base_counters
+    }
+
+    /// How often hints lied, in the order of `HintFault::ALL`.
+    pub fn hint_lies(&self) -> [u64; HINT_FAULTS] {
+        self.hint_lies
     }
 
     /// Returns the recorded schedule choices (delays, drops, etc.) observed during execution.
@@ -479,6 +537,11 @@ impl Cluster {
     /// Returns a slice of the simulated disk bytes for a given node.
     pub fn disk_bytes(&self, node: NodeId) -> Option<&[u8]> {
         self.idx(node).map(|i| self.disks[i].bytes.as_slice())
+    }
+
+    /// Named base files on a node's disk, unused ones included.
+    pub fn base_files(&self, node: NodeId) -> usize {
+        self.idx(node).map_or(0, |i| self.disks[i].bases.len())
     }
 
     /// Returns the client replies gathered during the simulation.
@@ -630,16 +693,19 @@ impl Cluster {
         self.finish_checks();
     }
 
-    /// Stops every fault, brings every node back, waits for a leader, then reads every key the
-    /// run touched. Each read goes through the log, so an answer proves the cluster still
-    /// commits, and its value shows whether an acknowledged write was lost.
+    /// Stops every fault, brings every node back, waits for a leader, then writes once and reads
+    /// every key the run touched. By then every node must have caught up as well. The write's answer proves the cluster still commits, because
+    /// reads do not enter the log. A read's value shows whether an acknowledged write was lost.
     fn run_quiet_period(&mut self) {
         self.quiet = true;
         let start = Timestamp(self.cfg.max_ns);
         for i in 0..self.nodes.len() {
             self.disks[i].fail_next_fsync = false;
             self.disks[i].fail_next_append = false;
+            self.disks[i].bases.disarm();
             self.nodes[i].set_reject_ok_ae(false);
+            let limits = self.limits();
+            self.nodes[i].set_limits(limits);
         }
         for a in 0..self.cfg.n {
             for b in (a + 1)..self.cfg.n {
@@ -658,30 +724,60 @@ impl Cluster {
                     .enqueue(start, WorldEvent::Recover { node: NodeId(a) });
             }
         }
-        let keys = self.history.keys();
-        let read_at = Timestamp(start.0.saturating_add(self.cfg.quiet_ns / 6 * 5));
-        for (i, key) in keys.iter().enumerate() {
-            self.sched.enqueue(
-                read_at,
-                WorldEvent::ClientToLeader {
-                    fallback: NodeId(0),
-                    req: ClientReq {
-                        client: QUIET_CLIENT,
-                        request: RequestId(i as u64),
-                        cmd: Cmd::Get { key: key.clone() },
+        let mut cmds = vec![
+            Cmd::OpenSession,
+            Cmd::Put {
+                session: SessionId(0),
+                key: QUIET_KEY.to_vec(),
+                value: b"v".to_vec(),
+            },
+        ];
+        cmds.extend(self.history.keys().into_iter().map(|key| Cmd::Get { key }));
+        // A read can be the first to find that the leader's base is damaged. The leader steps down
+        // then, so in such a run the client asks again. A swarm plan damages at most two nodes.
+        let sixths: &[u64] = if self.base_damaged { &[1, 3, 5] } else { &[5] };
+        for sixth in sixths {
+            let ask_at = Timestamp(start.0.saturating_add(self.cfg.quiet_ns / 6 * sixth));
+            for (i, cmd) in cmds.iter().enumerate() {
+                self.sched.enqueue(
+                    ask_at,
+                    WorldEvent::ClientToLeader {
+                        fallback: NodeId(0),
+                        req: ClientReq {
+                            client: QUIET_CLIENT,
+                            request: RequestId(i as u64),
+                            cmd: cmd.clone(),
+                        },
                     },
-                },
-            );
+                );
+            }
         }
         while self.step_once() {}
-        for (i, key) in keys.iter().enumerate() {
+        for (i, cmd) in cmds.iter().enumerate() {
             if !self.history.answered(QUIET_CLIENT, RequestId(i as u64)) {
                 self.note_check(Err(CheckFail::new(
                     CheckName::Liveness,
                     format!(
-                        "all nodes up and connected for {} ns, but a read of {:?} was not answered",
+                        "all nodes up and connected for {} ns, but {cmd:?} was not answered",
                         self.cfg.quiet_ns,
-                        String::from_utf8_lossy(key)
+                    ),
+                )));
+            }
+        }
+        let commit = |n: &Node| n.commit_index();
+        let furthest = self.nodes.iter().map(commit).max();
+        for i in 0..self.nodes.len() {
+            let node = &self.nodes[i];
+            // Judged by the disk. Damage that no read has met yet is not held against the node.
+            let bases = &self.disks[i].bases;
+            let broken = node.base_ref().is_some_and(|b| bases.is_broken(b.root));
+            let unhealed = broken && node.counters().disk_misses > 0;
+            if Some(commit(node)) != furthest || unhealed {
+                self.note_check(Err(CheckFail::new(
+                    CheckName::Liveness,
+                    format!(
+                        "node {i} is left behind at {:?} of {furthest:?}, base still damaged: {unhealed}",
+                        commit(node)
                     ),
                 )));
             }
@@ -693,14 +789,30 @@ impl Cluster {
         !self.quiet && self.cfg.buggify_reject_ok_ae >> i & 1 == 1
     }
 
-    /// The live leader with the highest term. A deposed leader may not know it yet.
-    fn current_leader(&self) -> Option<NodeId> {
+    /// The limits every node runs with now. Low limits would refuse the requests of the quiet
+    /// period, and a refused request looks like a cluster that makes no progress. The session
+    /// limit stays, because it is part of the replicated state.
+    fn limits(&self) -> Limits {
+        if self.quiet {
+            Limits {
+                max_sessions: self.cfg.limits.max_sessions,
+                ..Limits::default()
+            }
+        } else {
+            self.cfg.limits
+        }
+    }
+
+    /// Where a client that last talked to `known` ends up: `known` if it says it leads, else the
+    /// live leader with the highest term. A deposed leader may not know it yet, and a client
+    /// that stays with one is what a stale read needs.
+    fn leader_for(&self, known: NodeId) -> NodeId {
         self.nodes
             .iter()
             .enumerate()
             .filter(|(i, n)| self.alive[*i] && n.role() == Role::Leader)
-            .max_by_key(|(_, n)| n.current_term())
-            .map(|(_, n)| n.id())
+            .max_by_key(|(_, n)| (n.id() == known, n.current_term()))
+            .map_or(known, |(_, n)| n.id())
     }
 
     /// Upper bound for a random delay: `max`, or almost nothing in the quiet period.
@@ -779,6 +891,8 @@ impl Cluster {
         let dur = match kind {
             TimerKind::Election => self.election_delay(from, life),
             TimerKind::Heartbeat => self.heartbeat_delay(from, life),
+            TimerKind::BaseRetry => BASE_RETRY_NS,
+            TimerKind::Apply => APPLY_NS,
         };
         let at = Timestamp(now.0.saturating_add(dur));
         self.sched.enqueue(
@@ -842,11 +956,10 @@ impl Cluster {
     }
 
     /// Resolves an I/O operation delay using the active policy (schedule or RNG).
-    fn io_delay(&mut self, node: NodeId, op: &IoOp) -> u64 {
+    fn io_delay(&mut self, node: NodeId, queue: u8, extra: u64) -> u64 {
         let life = self.idx(node).map(|i| self.life[i]).unwrap_or(0);
-        let tag = u8::from(matches!(op, IoOp::Fsync));
-        let key = (node.0, life, tag);
-        let fallback = self.cfg.io_delay_min_ns;
+        let key = (node.0, life, queue);
+        let fallback = self.cfg.io_delay_min_ns.saturating_add(extra);
         match &mut self.policy {
             DrainPolicy::Schedule {
                 bind_delays, book, ..
@@ -860,8 +973,8 @@ impl Cluster {
             DrainPolicy::Swarm => {
                 let min = self.delay_cap(self.cfg.io_delay_min_ns);
                 let max = self.delay_cap(self.cfg.io_delay_max_ns);
-                let mut delay = self.rng.delay_ns(min, max);
-                if matches!(op, IoOp::Fsync) && self.cfg.buggify_slow_fsync && !self.quiet {
+                let mut delay = self.rng.delay_ns(min, max).saturating_add(extra);
+                if queue == IO_WAL_SYNC && self.cfg.buggify_slow_fsync && !self.quiet {
                     delay = delay.saturating_add(self.cfg.buggify_fsync_extra_ns);
                 }
                 let total = delay.saturating_add(self.jitter());
@@ -888,6 +1001,8 @@ impl Cluster {
         self.nodes[i] = make_node(id, self.cfg.n);
         let nack = self.rejects(i);
         self.nodes[i].set_reject_ok_ae(nack);
+        let limits = self.limits();
+        self.nodes[i].set_limits(limits);
         self.nodes[i].set_mutant(self.mutants[i]);
     }
 
@@ -949,7 +1064,7 @@ impl Cluster {
         let Some(i) = self.idx(from) else {
             return;
         };
-        let mem = self.nodes[i].log().entries();
+        let mem = self.nodes[i].log();
         let r = self
             .checker
             .observe_send(from, to, msg, mem, &self.disks[i]);
@@ -1260,7 +1375,9 @@ impl Cluster {
                 generation,
             } => !self.is_up(*node) || !self.timer_is_current(*node, *timer, *generation),
             WorldEvent::MessageDeliver { to, .. } => !self.is_up(*to),
-            WorldEvent::IoComplete { node, life, .. } => !self
+            WorldEvent::IoComplete { node, life, .. }
+            | WorldEvent::BaseDone { node, life, .. }
+            | WorldEvent::BlockRead { node, life, .. } => !self
                 .idx(*node)
                 .is_some_and(|i| self.life[i] == *life && self.alive[i]),
             WorldEvent::ClientInject { node, .. } => !self.is_up(*node),
@@ -1279,11 +1396,50 @@ impl Cluster {
         }
     }
 
+    /// The event as its client can send it now, with a real session id. `None` if the client
+    /// waits for its session, or asks for one that it already has.
+    fn bind_session(&mut self, mut event: WorldEvent) -> Option<WorldEvent> {
+        let (WorldEvent::ClientInject { req, .. } | WorldEvent::ClientToLeader { req, .. }) =
+            &mut event
+        else {
+            return Some(event);
+        };
+        let client = req.client;
+        match &mut req.cmd {
+            Cmd::Get { .. } => Some(event),
+            Cmd::OpenSession => {
+                (!self.sessions.contains_key(&(client, req.request))).then_some(event)
+            }
+            Cmd::Put { session, .. } => match self.sessions.get(&(client, RequestId(session.0))) {
+                Some(id) => {
+                    *session = *id;
+                    Some(event)
+                }
+                None => {
+                    self.held.push(event);
+                    None
+                }
+            },
+        }
+    }
+
+    /// A client learned a session. It sends what waited for it now.
+    fn learn_session(&mut self, client: ClientId, request: RequestId, id: SessionId) {
+        self.sessions.entry((client, request)).or_insert(id);
+        let now = self.sched.now();
+        for event in std::mem::take(&mut self.held) {
+            self.sched.enqueue(now, event);
+        }
+    }
+
     /// Processes a single `WorldEvent`, updating global state and optionally stepping the target node.
     fn apply_world(&mut self, time: Timestamp, seq: u64, event: WorldEvent) {
+        let Some(event) = self.bind_session(event) else {
+            return;
+        };
         let event = match event {
             WorldEvent::ClientToLeader { fallback, req } => WorldEvent::ClientInject {
-                node: self.current_leader().unwrap_or(fallback),
+                node: self.leader_for(fallback),
                 req,
             },
             other => other,
@@ -1325,15 +1481,37 @@ impl Cluster {
                 node,
                 id,
                 result,
-                sync_len,
+                sync,
                 ..
             } => {
                 let Some(i) = self.idx(node) else {
                     return;
                 };
-                self.disks[i].complete(sync_len, result);
+                self.disks[i].complete(sync, result);
                 self.applied_io.push((node, id, result));
                 self.step_node(node, Event::IoComplete { id, result });
+            }
+            WorldEvent::BaseDone {
+                node,
+                id,
+                synced,
+                result,
+                ..
+            } => {
+                if let (Some(i), Some(root)) = (self.idx(node), synced) {
+                    self.disks[i].bases.complete(root);
+                }
+                self.step_node(node, Event::BaseDone { id, result });
+            }
+            WorldEvent::BlockRead {
+                node, read, result, ..
+            } => self.step_node(node, Event::BlockRead { read, result }),
+            WorldEvent::BaseFault { node, fault } => {
+                if let Some(i) = self.idx(node) {
+                    let used = self.disks[i].named_base().map(|base| base.root);
+                    self.disks[i].bases.inject(fault, used);
+                    self.base_damaged |= used.is_some() && BaseFault::DAMAGE.contains(&fault);
+                }
             }
             WorldEvent::Crash { node, torn_extra } => {
                 let Some(i) = self.idx(node) else {
@@ -1343,7 +1521,10 @@ impl Cluster {
                 self.alive[i] = false;
                 self.life[i] = self.life[i].saturating_add(1);
                 self.bump_all_timers(node);
-                self.disks[i].crash_torn_len(extra);
+                // From the event itself, so that a replay needs no more than the torn length.
+                let mut fate = Rng::new(time.0 ^ u64::from(node.0));
+                self.disks[i].crash_with_fate(extra, &mut fate);
+                self.hints[i] = SimHint::default();
                 self.reset_node(i, node);
                 self.last_fault_at = time;
             }
@@ -1390,9 +1571,50 @@ impl Cluster {
         let Some(i) = self.idx(node) else {
             return;
         };
+        let before = self.nodes[i].counters();
         let effects = self.nodes[i].step(event);
+        let after = self.nodes[i].counters();
+        let sum = &mut self.base_counters;
+        sum.bases_built += after.bases_built - before.bases_built;
+        sum.bases_received += after.bases_received - before.bases_received;
+        sum.base_failures += after.base_failures - before.base_failures;
+        sum.disk_misses += after.disk_misses - before.disk_misses;
+        sum.hint_reads += after.hint_reads - before.hint_reads;
+        sum.disk_reads += after.disk_reads - before.disk_reads;
+        sum.hint_absent += after.hint_absent - before.hint_absent;
+        sum.hint_refused += after.hint_refused - before.hint_refused;
         self.interpret(node, effects);
         self.note_role(node);
+    }
+
+    /// What the hint of node `i` says about `name`, and when. `on_disk` is what it would have to be.
+    fn ask_hint(
+        &mut self,
+        i: usize,
+        name: Hash,
+        read: IoId,
+        root: Hash,
+        on_disk: Result<Vec<u8>, IoError>,
+    ) -> Vec<(u64, Result<Vec<u8>, IoError>)> {
+        let bases = &self.disks[i].bases;
+        let (Ok(block), Ok(file)) = (&on_disk, bases.file(root)) else {
+            return self.hints[i].honest(name);
+        };
+        if self.cfg.hint_liars >> i & 1 == 0 {
+            return self.hints[i].honest(name);
+        }
+        let truth = Truth {
+            block,
+            file,
+            old_file: bases.last_deleted(),
+        };
+        // From the question itself, so that a replay needs no more than the event.
+        let mut fate = Rng::new(self.sched.now().0 ^ read.local.rotate_left(40) ^ i as u64);
+        let (fault, answers) = self.hints[i].lie(&truth, self.cfg.hint_faults, &mut fate);
+        if let Some(fault) = fault {
+            self.hint_lies[fault as usize] += 1;
+        }
+        answers
     }
 
     /// A halted node is a crashed process that a supervisor restarts.
@@ -1418,7 +1640,11 @@ impl Cluster {
                         continue;
                     };
                     let pending = self.disks[i].apply_op(id, &op);
-                    let delay = self.io_delay(from, &op);
+                    let queue = match op {
+                        IoOp::Append { .. } => IO_WAL,
+                        IoOp::Fsync | IoOp::Replace { .. } => IO_WAL_SYNC,
+                    };
+                    let delay = self.io_delay(from, queue, 0);
                     let at = Timestamp(now.0.saturating_add(delay));
                     self.sched.enqueue(
                         at,
@@ -1426,10 +1652,77 @@ impl Cluster {
                             node: from,
                             id: pending.id,
                             result: pending.result,
-                            sync_len: pending.sync_len,
+                            sync: pending.sync,
                             life: self.life[i],
                         },
                     );
+                }
+                Effect::BaseSubmit { id, op } => {
+                    let Some(i) = self.idx(from) else {
+                        continue;
+                    };
+                    let result = self.disks[i].bases.run(&op);
+                    let is_slow = matches!(op, BaseOp::Build(_) | BaseOp::Check { .. });
+                    let extra = if is_slow && !self.quiet {
+                        self.cfg.slow_build_ns
+                    } else {
+                        0
+                    };
+                    let delay = self.io_delay(from, IO_BASE, extra);
+                    let synced = match op {
+                        BaseOp::Sync { root } if result.is_ok() => Some(root),
+                        _ => None,
+                    };
+                    self.sched.enqueue(
+                        Timestamp(now.0.saturating_add(delay)),
+                        WorldEvent::BaseDone {
+                            node: from,
+                            id,
+                            synced,
+                            result,
+                            life: self.life[i],
+                        },
+                    );
+                }
+                Effect::ReadBlock {
+                    read,
+                    root,
+                    name,
+                    offset,
+                    len,
+                    source,
+                } => {
+                    let Some(i) = self.idx(from) else {
+                        continue;
+                    };
+                    let on_disk = self.disks[i].bases.read(root, offset, len as usize);
+                    let (queue, answers) = match source {
+                        BlockSource::Disk => (IO_BLOCK, vec![(0, on_disk)]),
+                        BlockSource::Hint => (IO_HINT, self.ask_hint(i, name, read, root, on_disk)),
+                    };
+                    for (extra, result) in answers {
+                        let delay = self.io_delay(from, queue, extra);
+                        self.sched.enqueue(
+                            Timestamp(now.0.saturating_add(delay)),
+                            WorldEvent::BlockRead {
+                                node: from,
+                                read,
+                                result,
+                                life: self.life[i],
+                            },
+                        );
+                    }
+                }
+                Effect::OfferHint { name, bytes } => {
+                    if let Some(i) = self.idx(from) {
+                        self.hints[i].offer(name, bytes);
+                    }
+                }
+                Effect::Discard(_) => {}
+                Effect::DropBases { keep } => {
+                    if let Some(i) = self.idx(from) {
+                        self.disks[i].bases.drop_all_but(keep);
+                    }
                 }
                 Effect::Send { to, msg } => {
                     self.observe_outgoing(from, to, &msg);
@@ -1446,6 +1739,9 @@ impl Cluster {
                         .history
                         .complete(now, self.event_seq, to, request, resp.clone());
                     self.note_check(r);
+                    if let ClientResp::Session { id } = resp {
+                        self.learn_session(to, request, id);
+                    }
                     self.replies.push((to, resp));
                 }
                 Effect::Halt => self.restart_halted(from, now),
@@ -1472,8 +1768,17 @@ pub fn run(seed: u64, cfg: SimConfig) -> [u8; 32] {
         NodeId(0),
         ClientReq {
             client: ClientId(1),
+            request: RequestId(0),
+            cmd: Cmd::OpenSession,
+        },
+    );
+    cluster.inject_client(
+        NodeId(0),
+        ClientReq {
+            client: ClientId(1),
             request: RequestId(1),
             cmd: Cmd::Put {
+                session: SessionId(0),
                 key: b"k".to_vec(),
                 value: b"v".to_vec(),
             },
@@ -1517,6 +1822,21 @@ mod tests {
             },
         );
         assert_eq!(node.role(), Role::Leader);
+        // The no-op is entry 1, so this session is 2.
+        let session = SessionId(2);
+        let open = Event::ClientRequest { req: open_req() };
+        assert_eq!(
+            drive(node, disk, open),
+            vec![(ClientId(1), ClientResp::Session { id: session })]
+        );
+    }
+
+    fn open_req() -> ClientReq {
+        ClientReq {
+            client: ClientId(1),
+            request: RequestId(0),
+            cmd: Cmd::OpenSession,
+        }
     }
 
     fn put() -> Event {
@@ -1525,6 +1845,7 @@ mod tests {
                 client: ClientId(1),
                 request: RequestId(1),
                 cmd: Cmd::Put {
+                    session: SessionId(2),
                     key: b"k".to_vec(),
                     value: b"v".to_vec(),
                 },
@@ -1554,11 +1875,13 @@ mod tests {
         }
     }
 
+    /// Uses the session of `open_req`.
     fn put_req() -> ClientReq {
         ClientReq {
             client: ClientId(1),
             request: RequestId(1),
             cmd: Cmd::Put {
+                session: SessionId(0),
                 key: b"k".to_vec(),
                 value: b"v".to_vec(),
             },
@@ -1715,6 +2038,7 @@ mod tests {
         );
         cluster.inject_recover(NodeId(0));
         cluster.drain();
+        cluster.inject_client(NodeId(0), open_req());
         cluster.inject_client(NodeId(0), put_req());
         cluster.drain();
         cluster.inject_client(NodeId(0), get_client(2));
@@ -1722,6 +2046,7 @@ mod tests {
         assert_eq!(
             cluster.replies(),
             &[
+                (ClientId(1), ClientResp::Session { id: SessionId(2) }),
                 (
                     ClientId(1),
                     ClientResp::Ok {
@@ -1767,6 +2092,8 @@ mod tests {
             },
         );
         cluster.inject_recover(NodeId(0));
+        cluster.drain();
+        cluster.inject_client(NodeId(0), open_req());
         cluster.drain();
         let durable = cluster.durable_len(NodeId(0));
         cluster.inject_client(NodeId(0), put_req());
@@ -1842,6 +2169,7 @@ mod tests {
         let mut cluster = Cluster::new(11, raft_cfg());
         recover_all(&mut cluster);
         let leader = leader_of(&cluster).expect("leader");
+        cluster.inject_client(leader, open_req());
         cluster.inject_client(leader, put_req());
         cluster.drain();
         for i in 0..3 {
@@ -1866,6 +2194,7 @@ mod tests {
         let mut cluster = Cluster::new(13, raft_cfg());
         recover_all(&mut cluster);
         let leader = leader_of(&cluster).expect("leader");
+        cluster.inject_client(leader, open_req());
         cluster.inject_client(leader, put_req());
         cluster.inject_client(leader, put_req());
         cluster.drain();
@@ -1897,7 +2226,7 @@ mod tests {
         cluster.inject_crash(NodeId(0));
         cluster.drain();
         assert!(!cluster.alive(NodeId(0)));
-        cluster.inject_client(NodeId(0), put_req());
+        cluster.inject_client(NodeId(0), open_req());
         cluster.drain();
         assert!(cluster.replies().is_empty());
         cluster.inject_recover(NodeId(0));
@@ -1916,6 +2245,7 @@ mod tests {
             },
         );
         recover_all(&mut cluster);
+        cluster.inject_client(NodeId(0), open_req());
         cluster.inject_client(NodeId(0), put_req());
         cluster.drain();
         assert_eq!(

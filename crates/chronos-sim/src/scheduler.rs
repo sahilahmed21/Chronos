@@ -5,7 +5,12 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use chronos_protocol::{ClientReq, IoError, IoId, Message, MsgId, NodeId, TimerId, Timestamp};
+use chronos_protocol::{
+    BaseError, BaseOut, ClientReq, Hash, IoError, IoId, Message, MsgId, NodeId, TimerId, Timestamp,
+};
+
+use crate::bases::BaseFault;
+use crate::disk::SyncPoint;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorldEvent {
@@ -24,8 +29,27 @@ pub enum WorldEvent {
         node: NodeId,
         id: IoId,
         result: Result<(), IoError>,
-        sync_len: Option<usize>,
+        sync: Option<SyncPoint>,
         life: u64,
+    },
+    BaseDone {
+        node: NodeId,
+        id: IoId,
+        /// The file that a successful `BaseOp::Sync` makes durable.
+        synced: Option<Hash>,
+        result: Result<BaseOut, BaseError>,
+        life: u64,
+    },
+    BlockRead {
+        node: NodeId,
+        read: IoId,
+        result: Result<Vec<u8>, IoError>,
+        life: u64,
+    },
+    /// Damages the base in use, or makes a later base operation go wrong.
+    BaseFault {
+        node: NodeId,
+        fault: BaseFault,
     },
     Crash {
         node: NodeId,
@@ -38,12 +62,16 @@ pub enum WorldEvent {
         connected: bool,
         asymmetric: bool,
     },
+    /// `Cmd::Put::session` in `req` is not a real session id, because nobody knows one when a run
+    /// is planned. It is the request id of the `OpenSession` this client sends. `Cluster` holds
+    /// the request until that is answered and then fills in the answer. Same in `ClientToLeader`.
     ClientInject {
         node: NodeId,
         req: ClientReq,
     },
-    /// A client that knows who leads. Resolved when applied (and traced as `ClientInject`) to
-    /// the live leader with the highest term, or `fallback` when there is none.
+    /// A client that follows leader hints. Resolved when applied (and traced as `ClientInject`):
+    /// `fallback` if it believes it leads, else the live leader with the highest term, else
+    /// `fallback`.
     ClientToLeader {
         fallback: NodeId,
         req: ClientReq,

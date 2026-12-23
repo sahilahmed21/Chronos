@@ -10,10 +10,12 @@ use chronos_protocol::{ClientError, ClientId, ClientReq, ClientResp, Cmd, Reques
 
 use crate::check::{CheckFail, CheckName};
 
-const MAX_OPS: usize = 48;
+/// Width of the bit mask in `search`.
+const MAX_OPS: usize = 64;
 
 type Stamp = (Timestamp, u64);
-type LinState = BTreeMap<Vec<u8>, Vec<u8>>;
+/// The value of the one key being checked.
+type LinState = Option<Vec<u8>>;
 type LinCache = BTreeSet<(u64, LinState)>;
 
 #[derive(Clone, Debug)]
@@ -24,8 +26,17 @@ struct HistoryOp {
     result: Option<ClientResp>,
     /// Attempts sent but not answered yet. Any of them may still be applied.
     open: u32,
-    /// Some attempt was answered `Io`, so it may still be applied.
+    /// Some attempt was answered `Io` or `Expired`, so it may still be applied.
     maybe: bool,
+}
+
+impl HistoryOp {
+    fn key(&self) -> Option<&[u8]> {
+        match &self.cmd {
+            Cmd::Get { key } | Cmd::Put { key, .. } => Some(key),
+            Cmd::OpenSession => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -66,8 +77,8 @@ impl History {
     }
 
     /// Record a reply to one attempt. The first success completes the operation. A definite
-    /// failure completes it only when no other attempt can still be applied. `Io` means
-    /// "unknown", so it leaves the operation incomplete. Unmatched Reply is a recorder error.
+    /// failure completes it only when no other attempt can still be applied. `Io` and `Expired`
+    /// mean "unknown", so they leave the operation incomplete. Unmatched Reply is a recorder error.
     pub fn complete(
         &mut self,
         at: Timestamp,
@@ -103,13 +114,11 @@ impl History {
     pub fn keys(&self) -> BTreeSet<Vec<u8>> {
         self.ops
             .values()
-            .map(|op| match &op.cmd {
-                Cmd::Get { key } | Cmd::Put { key, .. } => key.clone(),
-            })
+            .filter_map(|op| op.key().map(<[u8]>::to_vec))
             .collect()
     }
 
-    /// Whether the operation went through the log and got its answer.
+    /// Whether the operation was executed and got its answer.
     pub fn answered(&self, client: ClientId, request: RequestId) -> bool {
         self.ops
             .get(&(client, request))
@@ -124,65 +133,96 @@ impl History {
                 format!("history has {} ops, cap {MAX_OPS}", self.ops.len()),
             ));
         }
-        let ops: Vec<&HistoryOp> = self.order.iter().filter_map(|k| self.ops.get(k)).collect();
-        let n = ops.len();
-        if n == 0 {
-            return Ok(());
-        }
-        let mut preds = vec![0u64; n];
-        for i in 0..n {
-            for j in 0..n {
-                if i == j {
-                    continue;
-                }
-                if let Some(ci) = ops[i].complete {
-                    if ci < ops[j].invoke {
-                        preds[j] |= 1u64 << i;
-                    }
-                }
+        // A history is linearizable exactly when the history of every single key is.
+        for key in self.keys() {
+            let ops: Vec<&HistoryOp> = self
+                .order
+                .iter()
+                .filter_map(|k| self.ops.get(k))
+                .filter(|op| op.key() == Some(key.as_slice()))
+                .collect();
+            if !key_is_linearizable(&ops) {
+                return Err(CheckFail::new(
+                    CheckName::Linearizability,
+                    format!(
+                        "no linearization of the client history of key {:?}",
+                        String::from_utf8_lossy(&key)
+                    ),
+                ));
             }
         }
-        let remaining = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-        let mut cache = LinCache::new();
-        if search(&LinState::new(), remaining, &ops, &preds, &mut cache) {
-            Ok(())
-        } else {
-            Err(CheckFail::new(
-                CheckName::Linearizability,
-                "no linearization of the client history",
-            ))
-        }
+        Ok(())
     }
 }
 
-fn spec_apply(map: &mut LinState, cmd: &Cmd) -> ClientResp {
+/// Searches for an order of `ops`, which all use one key.
+///
+/// Operations that cannot change the verdict are left out, because the search is exponential in
+/// concurrent ones: definite failures, unanswered reads, and unanswered writes whose value no
+/// read returned. Such a write either never ran or was overwritten before anybody looked.
+fn key_is_linearizable(ops: &[&HistoryOp]) -> bool {
+    let seen = |value: &[u8]| {
+        ops.iter().any(|op| {
+            matches!(op.cmd, Cmd::Get { .. })
+                && matches!(&op.result, Some(ClientResp::Ok { value: v }) if v == value)
+        })
+    };
+    let ops: Vec<&HistoryOp> = ops
+        .iter()
+        .copied()
+        .filter(|op| match (&op.result, &op.cmd) {
+            (Some(resp), _) => !is_definite_fail(resp),
+            (None, Cmd::Put { value, .. }) => seen(value),
+            (None, _) => false,
+        })
+        .collect();
+    let n = ops.len();
+    let mut preds = vec![0u64; n];
+    for i in 0..n {
+        for j in 0..n {
+            if ops[i].complete.is_some_and(|done| done < ops[j].invoke) {
+                preds[j] |= 1u64 << i;
+            }
+        }
+    }
+    let remaining = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    search(&None, remaining, &ops, &preds, &mut LinCache::new())
+}
+
+fn spec_apply(state: &mut LinState, cmd: &Cmd) -> ClientResp {
     match cmd {
-        Cmd::Get { key } => match map.get(key) {
+        Cmd::Get { .. } => match state {
             Some(value) => ClientResp::Ok {
                 value: value.clone(),
             },
             None => ClientResp::Err(ClientError::NotFound),
         },
-        Cmd::Put { key, value } => {
-            map.insert(key.clone(), value.clone());
+        Cmd::Put { value, .. } => {
+            *state = Some(value.clone());
             ClientResp::Ok {
                 value: value.clone(),
             }
         }
+        // Has no key, so it is never part of a search.
+        Cmd::OpenSession => ClientResp::Err(ClientError::Invalid),
     }
 }
 
 fn is_definite_fail(resp: &ClientResp) -> bool {
     matches!(
         resp,
-        ClientResp::Err(ClientError::Invalid | ClientError::NotLeader)
+        ClientResp::Err(ClientError::Invalid | ClientError::NotLeader | ClientError::Busy)
     )
 }
 
-/// `Io` may have been applied (fsync failed after append/replicate). Spec:
-/// unknown/timeout-after-possible-apply stays incomplete, not a definite miss.
+/// `Io` may have been applied (fsync failed after append/replicate). `Expired` says that an earlier
+/// attempt may have been. Spec: unknown/timeout-after-possible-apply stays incomplete, not a
+/// definite miss.
 fn is_unknown(resp: &ClientResp) -> bool {
-    matches!(resp, ClientResp::Err(ClientError::Io))
+    matches!(
+        resp,
+        ClientResp::Err(ClientError::Io | ClientError::Expired)
+    )
 }
 
 fn search(
@@ -209,11 +249,6 @@ fn search(
         }
         let rest = remaining ^ bit;
         match ops[i].result.as_ref() {
-            Some(resp) if is_definite_fail(resp) => {
-                if search(state, rest, ops, preds, cache) {
-                    return true;
-                }
-            }
             Some(resp) => {
                 let mut next = state.clone();
                 let got = spec_apply(&mut next, &ops[i].cmd);
@@ -239,13 +274,14 @@ fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chronos_protocol::{ClientId, RequestId};
+    use chronos_protocol::{ClientId, RequestId, SessionId};
 
     fn put_req(request: u64, value: &[u8]) -> ClientReq {
         ClientReq {
             client: ClientId(1),
             request: RequestId(request),
             cmd: Cmd::Put {
+                session: SessionId(1),
                 key: b"k".to_vec(),
                 value: value.to_vec(),
             },
@@ -382,17 +418,19 @@ mod tests {
 
     #[test]
     fn io_then_retry_may_take_effect_late() {
-        check_steps(&[
-            (1, true, None),
-            (1, true, err(ClientError::Io)),
-            (2, false, None),
-            (2, false, err(ClientError::NotFound)),
-            (1, true, None),
-            (1, true, Some(ok(b"a"))),
-            (3, false, None),
-            (3, false, Some(ok(b"a"))),
-        ])
-        .unwrap();
+        for unknown in [ClientError::Io, ClientError::Expired] {
+            check_steps(&[
+                (1, true, None),
+                (1, true, err(unknown)),
+                (2, false, None),
+                (2, false, err(ClientError::NotFound)),
+                (1, true, None),
+                (1, true, Some(ok(b"a"))),
+                (3, false, None),
+                (3, false, Some(ok(b"a"))),
+            ])
+            .unwrap();
+        }
     }
 
     /// The fix must not hide real losses: an acknowledged Put may not disappear.
@@ -413,14 +451,65 @@ mod tests {
     /// Every attempt definitely failed, so the value must never be seen.
     #[test]
     fn value_from_a_put_that_only_failed_is_caught() {
-        let e = check_steps(&[
+        for refusal in [ClientError::NotLeader, ClientError::Busy] {
+            let e = check_steps(&[
+                (1, true, None),
+                (1, true, err(refusal)),
+                (2, false, None),
+                (2, false, Some(ok(b"a"))),
+            ])
+            .unwrap_err();
+            assert_eq!(e.check, CheckName::Linearizability);
+        }
+    }
+
+    /// A write may be left out of the search only if nobody read its value.
+    #[test]
+    fn an_unanswered_put_counts_once_a_read_returns_its_value() {
+        check_steps(&[
             (1, true, None),
-            (1, true, err(ClientError::NotLeader)),
             (2, false, None),
             (2, false, Some(ok(b"a"))),
         ])
+        .unwrap();
+        let e = check_steps(&[
+            (1, true, None),
+            (2, false, None),
+            (2, false, Some(ok(b"a"))),
+            (3, false, None),
+            (3, false, err(ClientError::NotFound)),
+        ])
         .unwrap_err();
         assert_eq!(e.check, CheckName::Linearizability);
+    }
+
+    #[test]
+    fn one_bad_key_among_good_ones_is_caught() {
+        let mut h = History::new();
+        for (r, key) in [b"a", b"b", b"c"].iter().enumerate() {
+            let (r, t) = (r as u64, 10 * r as u64);
+            let mut put = put_req(2 * r, b"v");
+            put.cmd = Cmd::Put {
+                session: SessionId(1),
+                key: key.to_vec(),
+                value: b"v".to_vec(),
+            };
+            h.invoke(Timestamp(t), 0, &put);
+            h.complete(Timestamp(t + 1), 0, put.client, put.request, ok(b"v"))
+                .unwrap();
+            let mut get = get_req(1, 2 * r + 1);
+            get.cmd = Cmd::Get { key: key.to_vec() };
+            h.invoke(Timestamp(t + 2), 0, &get);
+            let seen = if *key == b"b" {
+                ClientResp::Err(ClientError::NotFound)
+            } else {
+                ok(b"v")
+            };
+            h.complete(Timestamp(t + 3), 0, get.client, get.request, seen)
+                .unwrap();
+        }
+        let e = h.linearizable().unwrap_err();
+        assert!(e.detail.contains("\"b\""), "{}", e.detail);
     }
 
     #[test]

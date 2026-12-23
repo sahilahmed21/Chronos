@@ -31,3 +31,29 @@ Source: `agent/tests/experimental/test_sandbox.py`. All 8 pass. On hosts without
 - **Network egress is all-or-nothing.** Nothing is allowlisted; the command cannot reach the network at all.
 - **Prompt injection itself.** The sandbox contains what a command can do. It does not decide whether a command should run. That decision is the harness's capability policy: in `world.py`, a privileged call driven by tool output is a `tainted_privileged_call` violation.
 - **Windows hosts.** Not supported (tests skip). Run under WSL2 or Linux.
+
+---
+
+# Threat model: `chronos-node` on a network
+
+`chronos-node` has no authentication, no authorization and no encryption (ADR-0005). It trusts everybody who can reach its ports. The default addresses are loopback. Beyond one machine, only the nodes and their clients may be able to reach them: a private network or firewall rules, with a tunnel if others share the wire.
+
+## What a stranger could do
+
+| Reaches | Can |
+|---|---|
+| The client port | Read every key it can name, and overwrite any key. Read the counters. Open 10,000 sessions, which pushes out those of others: their writes are then answered `Expired`, outcome unknown. Take all 256 client connections. |
+| The peer port | Say that it is another node: the first frame holds a number, not a proof. With that, forge votes, acknowledgements, log entries and a whole base. That can depose the leader, lose committed writes, replace all data, or stop the cluster. Raft assumes that nodes fail but do not lie. Take all 64 peer connections. |
+| The wire | Read and change everything. The CRC-32 of a frame finds accidents, not attacks. |
+| The data directory | Read everything. The files are not encrypted. |
+
+The name check of a base does not help here: a stranger who sends a base also sends its names.
+
+## What it withstands
+
+- Bytes that are no message. They close the connection. Every decoder is tested with cut, changed and random input, and the end-to-end test throws 300 connections full of garbage at a running cluster.
+- Lengths that are lies. A frame of a client is at most 1 MiB, and memory grows with what arrives, not with what was announced.
+- Clients that send too much or do not read their answers. Every queue has a limit, and the second kind is disconnected after 4 MiB.
+- A second process on the same data directory. It does not start.
+
+Logs hold node numbers, terms, indexes and counts, never keys or values.

@@ -112,7 +112,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cmd, String> {
             "--ops" => {
                 let n = parse_u64(&next(&mut it, "--ops")?, "--ops")?;
                 if n == 0 || n > 40 {
-                    return Err("--ops must be 1..=40 (48-op linearizability cap)".into());
+                    return Err("--ops must be 1..=40 (64-op linearizability cap)".into());
                 }
                 workload.ops = Some(n as usize);
             }

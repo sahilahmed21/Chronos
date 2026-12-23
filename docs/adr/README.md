@@ -6,3 +6,4 @@
 | [0002](0002-feature-gated-mutants.md) | Gate protocol mutants behind a Cargo feature | accepted | 2026-11-10 |
 | [0003](0003-fail-stop-disk.md) | A disk error stops the node | accepted | 2026-12-22 |
 | [0004](0004-disk-truth-oracle.md) | Durability checks read the disk, not the node | accepted | 2026-12-22 |
+| [0005](0005-truth-check-hint.md) | Bounded state, checked reads | accepted | 2026-12-23 |

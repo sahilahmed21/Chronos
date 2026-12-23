@@ -4,3 +4,4 @@
 //! Spec: `docs/02-architecture.md` D7, D8, D12.
 
 pub mod machine;
+pub mod store;

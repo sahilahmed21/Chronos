@@ -3,15 +3,26 @@
 //! Spec: `docs/roadmap/P04-faults.md`. Cluster heap only; not `drive()`.
 
 use chronos_protocol::{
-    ClientError, ClientId, ClientReq, ClientResp, Cmd, Message, NodeId, RequestId, Role, Timestamp,
+    ClientError, ClientId, ClientReq, ClientResp, Cmd, Message, NodeId, RequestId, Role, SessionId,
+    Timestamp,
 };
 use chronos_sim::{CheckName, Cluster, DropRule, RpcKind, SimConfig, WorldEvent};
 
+fn open_req() -> ClientReq {
+    ClientReq {
+        client: ClientId(1),
+        request: RequestId(0),
+        cmd: Cmd::OpenSession,
+    }
+}
+
+/// Uses the session of `open_req`.
 fn put_req() -> ClientReq {
     ClientReq {
         client: ClientId(1),
         request: RequestId(1),
         cmd: Cmd::Put {
+            session: SessionId(0),
             key: b"k".to_vec(),
             value: b"v".to_vec(),
         },
@@ -85,6 +96,7 @@ fn partition_leader_from_majority() {
     let leader = leader_of(&cluster).expect("leader");
     let n = cluster.node_count();
     let pre_term = cluster.node(leader).unwrap().current_term();
+    cluster.inject_client(leader, open_req());
     cluster.inject_client(leader, put_req());
     cluster.drain();
     for i in 0..n {
@@ -165,6 +177,7 @@ fn message_delay_triggers_election_then_progress() {
     wait_leader(&mut cluster);
     assert_election_safety(&cluster);
     let leader = leader_of(&cluster).expect("leader");
+    cluster.inject_client(leader, open_req());
     cluster.inject_client(leader, put_req());
     cluster.drain();
     assert_election_safety(&cluster);
@@ -276,6 +289,7 @@ fn crash_leader_restart_after_delay_keeps_committed_put() {
     let mut cluster = Cluster::new(41, raft_cfg());
     recover_all(&mut cluster);
     let leader = leader_of(&cluster).expect("leader");
+    cluster.inject_client(leader, open_req());
     cluster.inject_client(leader, put_req());
     cluster.drain();
     for i in 0..cluster.node_count() {
@@ -321,6 +335,7 @@ fn fsync_lie_ok_then_crash_loses_put() {
         },
     );
     recover_all(&mut cluster);
+    cluster.inject_client(NodeId(0), open_req());
     cluster.inject_client(NodeId(0), put_req());
     cluster.drain();
     assert_eq!(
@@ -360,6 +375,7 @@ fn buggify_slow_fsync_still_safe() {
     recover_all(&mut cluster);
     assert_election_safety(&cluster);
     let leader = leader_of(&cluster).expect("leader");
+    cluster.inject_client(leader, open_req());
     cluster.inject_client(leader, put_req());
     cluster.drain();
     assert_election_safety(&cluster);
@@ -385,13 +401,16 @@ fn leader_append_failure_restarts_the_node_and_the_retry_succeeds() {
     let mut cluster = Cluster::new(31, cfg);
     recover_all(&mut cluster);
     let old = leader_of(&cluster).expect("leader");
+    cluster.inject_client(old, open_req());
+    cluster.drain();
+    assert_eq!(cluster.replies().len(), 1);
     cluster.fail_next_append(old);
     cluster.inject_client(old, put_req());
     while cluster.alive(old) {
         assert!(cluster.step_once(), "halted node was never taken down");
     }
     assert_eq!(
-        cluster.replies(),
+        cluster.replies()[1..],
         [(ClientId(1), ClientResp::Err(ClientError::Io))]
     );
     while leader_of(&cluster).is_none() {
@@ -422,6 +441,7 @@ fn quiet_period_repairs_the_cluster_and_reads_back_the_write() {
     let leader = leader_of(&cluster).expect("leader");
     let mut rest = others(3, leader);
     let (a, b) = (rest.next().unwrap(), rest.next().unwrap());
+    cluster.inject_client(leader, open_req());
     cluster.inject_client(leader, put_req());
     cluster.drain();
     cluster.inject_crash(a);

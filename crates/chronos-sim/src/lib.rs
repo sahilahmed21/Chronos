@@ -2,17 +2,21 @@
 //!
 //! Spec: `docs/02-architecture.md`. No dependency on `chronos-node`.
 
+pub mod bases;
 pub mod check;
 pub mod cluster;
 pub mod disk;
 pub mod fuzz;
+pub mod hints;
 pub mod history;
 pub mod minify;
+pub mod model;
 pub mod net;
 pub mod rng;
 pub mod scheduler;
 pub mod trace;
 
+pub use bases::BaseFault;
 pub use check::{CheckFail, CheckName, Checker, NodeSnap};
 pub use cluster::{
     run, Cluster, DelayBind, DeliveryToken, ObservedSchedule, ReplayBook, SendKey, SimConfig,
@@ -25,6 +29,7 @@ pub use fuzz::{
     Coverage, CoverageSummary, FailFileHeader, FaultConfig, Profile, ReplayVerdict, RunReport,
     SwarmPlan, Workload,
 };
+pub use hints::{HintFault, HINT_FAULTS};
 pub use history::History;
 pub use minify::{
     format_min_schedule, minify, minify_input, Atom, MinResult, MinifyInput, MinifyOutcome,

@@ -6,9 +6,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::disk::SimDisk;
+use crate::disk::{DiskView, SimDisk};
+use crate::model::{read_base, BaseContents, Model, Rows};
 use chronos_protocol::{
-    Index, LogEntry, Message, Node, NodeId, PersistCookie, Role, Term, Timestamp,
+    BaseRef, Hash, Index, Limits, Log, LogEntry, Message, Node, NodeId, PersistCookie, Role, Term,
+    Timestamp,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +26,10 @@ pub enum CheckName {
     CurrentTermCommit,
     MatchIndexSelfFsync,
     CommitNotDurable,
+    /// A durable WAL names a base that its disk does not durably hold, or the log starts elsewhere.
+    BaseNotDurable,
+    /// A base in use differs from what the applied entries give.
+    BaseMismatch,
     Linearizability,
     CheckerCapacity,
     UnmatchedReply,
@@ -79,6 +85,8 @@ impl CheckName {
             Self::CurrentTermCommit => "CurrentTermCommit",
             Self::MatchIndexSelfFsync => "MatchIndexSelfFsync",
             Self::CommitNotDurable => "CommitNotDurable",
+            Self::BaseNotDurable => "BaseNotDurable",
+            Self::BaseMismatch => "BaseMismatch",
             Self::Linearizability => "Linearizability",
             Self::CheckerCapacity => "CheckerCapacity",
             Self::UnmatchedReply => "UnmatchedReply",
@@ -99,6 +107,8 @@ impl CheckName {
             "CurrentTermCommit" => Some(Self::CurrentTermCommit),
             "MatchIndexSelfFsync" => Some(Self::MatchIndexSelfFsync),
             "CommitNotDurable" => Some(Self::CommitNotDurable),
+            "BaseNotDurable" => Some(Self::BaseNotDurable),
+            "BaseMismatch" => Some(Self::BaseMismatch),
             "Linearizability" => Some(Self::Linearizability),
             "CheckerCapacity" => Some(Self::CheckerCapacity),
             "UnmatchedReply" => Some(Self::UnmatchedReply),
@@ -127,22 +137,67 @@ pub struct CheckView<'a> {
 pub struct Checker {
     leaders_by_term: BTreeMap<Term, NodeId>,
     es_ok: bool,
-    leader_log: BTreeMap<(Term, NodeId), Vec<LogEntry>>,
+    leader_log: BTreeMap<(Term, NodeId), Log>,
+    /// Where the log of each leader started when its missing part was last compared.
+    compared_from: BTreeMap<(Term, NodeId), Index>,
     committed: BTreeMap<Index, (Term, LogEntry)>,
+    /// Every entry any node applied, kept after the nodes cut it from their logs.
     applied: BTreeMap<Index, LogEntry>,
     commit_hi: BTreeMap<(NodeId, u64), Index>,
+    /// The state after the last base that was checked.
+    model: Model,
+    /// The base each node had when it was last checked, and in which life.
+    base_seen: BTreeMap<NodeId, (u64, BaseRef)>,
+    /// What the bases in use hold, read from disk by the checker itself.
+    bases: BTreeMap<Hash, BaseContents>,
+    /// Life, last applied entry and base of each node whose state was compared last.
+    states_seen: Vec<(NodeId, u64, Index, Option<BaseRef>)>,
 }
 
 impl Checker {
     pub fn new() -> Self {
+        Self::with_max_sessions(Limits::default().max_sessions)
+    }
+
+    /// `max_sessions`: the limit every node runs with.
+    pub fn with_max_sessions(max_sessions: usize) -> Self {
         Self {
             leaders_by_term: BTreeMap::new(),
             es_ok: true,
             leader_log: BTreeMap::new(),
+            compared_from: BTreeMap::new(),
             committed: BTreeMap::new(),
             applied: BTreeMap::new(),
             commit_hi: BTreeMap::new(),
+            model: Model::new(max_sessions),
+            base_seen: BTreeMap::new(),
+            bases: BTreeMap::new(),
+            states_seen: Vec::new(),
         }
+    }
+
+    /// The entry a log has at `index`, or had before a base covered it.
+    fn entry_in<'a>(&'a self, log: &'a Log, index: u64) -> Option<&'a LogEntry> {
+        let index = Index(index);
+        if index > log.start() {
+            log.entry(index)
+        } else {
+            self.applied.get(&index)
+        }
+    }
+
+    /// Whether the disk holds exactly the entries `1..=upto` of `log`. A base holds what it covers:
+    /// `bases_are_durable` and `adopted_bases` judge the bases themselves.
+    fn holds(&self, disk: &DiskView, log: &Log, upto: u64) -> bool {
+        let covered = disk.base.is_none_or(|base| {
+            let entry = self.entry_in(log, base.index.0);
+            entry.is_some_and(|e| e.term == base.term) || base.index.0 > upto
+        });
+        covered
+            && (disk.start() + 1..=upto).all(|i| {
+                let held = disk.entry(i);
+                held.is_some() && held == self.entry_in(log, i)
+            })
     }
 
     pub fn election_safety_ok(&self) -> bool {
@@ -151,13 +206,13 @@ impl Checker {
 
     /// Persist-before-send and persist-before-ack, judged by the bytes on `disk`. The node's own
     /// `durable()` claim is not consulted: a wrong claim is one of the bugs to catch.
-    /// `mem` is the sender's in-memory log, sentinel included.
+    /// `mem` is the sender's in-memory log.
     pub fn observe_send(
         &self,
         from: NodeId,
         to: NodeId,
         msg: &Message,
-        mem: &[LogEntry],
+        mem: &Log,
         disk: &SimDisk,
     ) -> Result<(), CheckFail> {
         let (term, vote) = match msg {
@@ -170,21 +225,22 @@ impl Checker {
                 term,
                 success: true,
                 match_index,
+                ..
             } => {
                 let view = disk.view();
-                let n = match_index.0 as usize;
-                let held = view.log.get(..n);
-                if view.term >= *term && held.is_some() && held == mem.get(1..=n) {
+                let n = match_index.0;
+                let held = self.holds(&view, mem, n);
+                if view.term >= *term && held {
                     return Ok(());
                 }
+                let last = view.start() + view.log.len() as u64;
                 return Err(CheckFail::new(
                     CheckName::PersistBeforeAck,
                     format!(
-                        "node {from:?} acked match_index {n} term {} but disk has term {} and {} entries{}",
+                        "node {from:?} acked match_index {n} term {} but disk has term {} and {last} entries{}",
                         term.0,
                         view.term.0,
-                        view.log.len(),
-                        if held.is_some() && held != mem.get(1..=n) {
+                        if last >= n && !held {
                             ", not the acked ones"
                         } else {
                             ""
@@ -214,6 +270,9 @@ impl Checker {
         self.note_commits(&view, engineering)?;
         self.leader_completeness(&view)?;
         self.state_machine_safety(&view)?;
+        bases_are_durable(&view)?;
+        self.adopted_bases(&view)?;
+        self.same_state(&view)?;
         if engineering {
             self.match_index_self_fsync(&view)?;
         }
@@ -286,37 +345,43 @@ impl Checker {
             if !alive_at(view, i) || node.role() != Role::Leader {
                 continue;
             }
-            let snap = node.log().entries().to_vec();
+            let log = node.log();
             let key = (node.current_term(), node.id());
-            match self.leader_log.get(&key) {
-                None => {
-                    self.leader_log.insert(key, snap);
+            if let Some(old) = self.leader_log.get_mut(&key) {
+                let what = if log.last_index() < old.last_index() {
+                    Some("shrank")
+                } else if log.start() < old.start()
+                    || log.term_at(log.start()) != old.term_at(log.start())
+                {
+                    Some("starts elsewhere")
+                } else {
+                    let kept = log.start().0 + 1..=old.last_index().0;
+                    kept.map(Index)
+                        .any(|i| log.entry(i) != old.entry(i))
+                        .then_some("overwrote a prefix")
+                };
+                if let Some(what) = what {
+                    return Err(CheckFail::new(
+                        CheckName::LeaderAppendOnly,
+                        format!(
+                            "leader {:?} term {} log {what}: {:?}..={:?} -> {:?}..={:?}",
+                            node.id(),
+                            node.current_term().0,
+                            old.start(),
+                            old.last_index(),
+                            log.start(),
+                            log.last_index()
+                        ),
+                    ));
                 }
-                Some(old) => {
-                    if snap.len() < old.len() {
-                        return Err(CheckFail::new(
-                            CheckName::LeaderAppendOnly,
-                            format!(
-                                "leader {:?} term {} log shrank {} -> {}",
-                                node.id(),
-                                node.current_term().0,
-                                old.len(),
-                                snap.len()
-                            ),
-                        ));
-                    }
-                    if snap[..old.len()] != old[..] {
-                        return Err(CheckFail::new(
-                            CheckName::LeaderAppendOnly,
-                            format!(
-                                "leader {:?} term {} overwrote a prefix",
-                                node.id(),
-                                node.current_term().0
-                            ),
-                        ));
-                    }
-                    self.leader_log.insert(key, snap);
+                old.cut(log.start());
+                for i in old.last_index().0 + 1..=log.last_index().0 {
+                    old.append(log.entry(Index(i)).cloned().unwrap_or_else(|| {
+                        unreachable!("a log has every entry from its start to its end")
+                    }));
                 }
+            } else {
+                self.leader_log.insert(key, log.clone());
             }
         }
         Ok(())
@@ -332,16 +397,20 @@ impl Checker {
             .collect();
         for (a, left) in alive.iter().enumerate() {
             for right in alive.iter().skip(a + 1) {
+                let (left_log, right_log) = (left.log(), right.log());
                 let max = left.last_log_index().min(right.last_log_index());
+                let min = left_log.start().max(right_log.start());
                 // The highest shared (index, term) covers every lower one.
-                let Some(top) = (0..=max.0).rev().map(Index).find(|&i| {
-                    let term = left.log().term_at(i);
-                    term.is_some() && term == right.log().term_at(i)
+                let Some(top) = (min.0..=max.0).rev().map(Index).find(|&i| {
+                    let term = left_log.term_at(i);
+                    term.is_some() && term == right_log.term_at(i)
                 }) else {
                     continue;
                 };
-                let differs = (0..=top.0)
-                    .find(|&k| left.log().entry(Index(k)) != right.log().entry(Index(k)));
+                // Where one log was cut and the other not, compare with what was applied.
+                let from = left_log.start().min(right_log.start()).0 + 1;
+                let differs = (from..=top.0)
+                    .find(|&k| self.entry_in(left_log, k) != self.entry_in(right_log, k));
                 if let Some(k) = differs {
                     return Err(CheckFail::new(
                         CheckName::LogMatching,
@@ -350,7 +419,7 @@ impl Checker {
                             left.id(),
                             right.id(),
                             top.0,
-                            left.log().term_at(top).unwrap_or_default().0,
+                            left_log.term_at(top).unwrap_or_default().0,
                             k
                         ),
                     ));
@@ -405,7 +474,7 @@ impl Checker {
                         }
                     }
                     if engineering {
-                        commit_is_durable(view, node, cur)?;
+                        self.commit_is_durable(view, node, cur)?;
                     }
                     for n in prev.0.saturating_add(1)..=cur.0 {
                         let idx = Index(n);
@@ -422,16 +491,23 @@ impl Checker {
         Ok(())
     }
 
-    fn leader_completeness(&self, view: &CheckView<'_>) -> Result<(), CheckFail> {
-        for (idx, (term, entry)) in &self.committed {
-            for (i, node) in view.nodes.iter().enumerate() {
-                if !alive_at(view, i) || node.role() != Role::Leader {
-                    continue;
-                }
+    fn leader_completeness(&mut self, view: &CheckView<'_>) -> Result<(), CheckFail> {
+        for (i, node) in view.nodes.iter().enumerate() {
+            if !alive_at(view, i) || node.role() != Role::Leader {
+                continue;
+            }
+            let (log, key) = (node.log(), (node.current_term(), node.id()));
+            // What a base covers cannot change under a leader, so once for each start is enough.
+            let compared = self.compared_from.insert(key, log.start());
+            let from = match compared {
+                Some(start) if start == log.start() => start.0 + 1,
+                _ => 0,
+            };
+            for (idx, (term, entry)) in self.committed.range(Index(from)..) {
                 if node.current_term() <= *term {
                     continue;
                 }
-                match node.log().entry(*idx) {
+                match self.entry_in(log, idx.0) {
                     Some(e) if e == entry => {}
                     other => {
                         return Err(CheckFail::new(
@@ -457,7 +533,7 @@ impl Checker {
                 continue;
             }
             let last = node.last_applied();
-            for n in 1..=last.0 {
+            for n in node.log().start().0 + 1..=last.0 {
                 let idx = Index(n);
                 let Some(entry) = node.log().entry(idx) else {
                     return Err(CheckFail::new(
@@ -484,24 +560,130 @@ impl Checker {
                 }
             }
         }
-        let alive: Vec<&Node> = view
+        Ok(())
+    }
+
+    /// A base is read once per node and life, when the node starts to use it: from the disk, by the
+    /// checker's own reader, and compared with the checker's own model.
+    fn adopted_bases(&mut self, view: &CheckView<'_>) -> Result<(), CheckFail> {
+        for (i, node) in view.nodes.iter().enumerate() {
+            let (Some(disk), true) = (view.disks.get(i), alive_at(view, i)) else {
+                continue;
+            };
+            let life = view.life.get(i).copied().unwrap_or(0);
+            let base = node.base_ref();
+            let start = node.log().start();
+            let start_term = node.log().term_at(start);
+            if (start, start_term)
+                != base.map_or((Index(0), Some(Term(0))), |b| (b.index, Some(b.term)))
+            {
+                return Err(CheckFail::new(
+                    CheckName::BaseNotDurable,
+                    format!(
+                        "node {:?} log starts at {start:?} but its base is {base:?}",
+                        node.id()
+                    ),
+                ));
+            }
+            let Some(base) = base else {
+                continue;
+            };
+            if self.base_seen.get(&node.id()) == Some(&(life, base)) {
+                continue;
+            }
+            if disk.named_base() != Some(base) {
+                return Err(CheckFail::new(
+                    CheckName::BaseNotDurable,
+                    format!(
+                        "node {:?} uses {base:?} but its disk names {:?}",
+                        node.id(),
+                        disk.named_base()
+                    ),
+                ));
+            }
+            self.base_seen.insert(node.id(), (life, base));
+            if disk.bases.is_broken(base.root) {
+                continue;
+            }
+            let contents = disk.bases.durable_bytes(base.root).and_then(read_base);
+            self.advance_model(base.index)?;
+            let model = &self.model;
+            let term = self.applied.get(&base.index).map(|e| e.term);
+            let differs = match &contents {
+                None => Some("is unreadable"),
+                Some(c) if c.id != base || term != Some(base.term) => Some("has another name"),
+                Some(c) if c.rows != model.rows => Some("has wrong rows"),
+                Some(c) if c.sessions != model.sessions() => Some("has wrong sessions"),
+                Some(_) => None,
+            };
+            if let Some(differs) = differs {
+                return Err(CheckFail::new(
+                    CheckName::BaseMismatch,
+                    format!("node {:?} base at {} {differs}", node.id(), base.index.0),
+                ));
+            }
+            self.bases.extend(contents.map(|c| (base.root, c)));
+            let used: Vec<Hash> = self.base_seen.values().map(|(_, b)| b.root).collect();
+            self.bases.retain(|root, _| used.contains(root));
+        }
+        Ok(())
+    }
+
+    /// Brings the model to the state after `index`.
+    fn advance_model(&mut self, index: Index) -> Result<(), CheckFail> {
+        if self.model.index > index.0 {
+            self.model = self.model.restart();
+        }
+        while self.model.index < index.0 {
+            let next = self.model.index + 1;
+            let Some(entry) = self.applied.get(&Index(next)) else {
+                return Err(CheckFail::new(
+                    CheckName::BaseMismatch,
+                    format!("a base covers entry {next}, which nobody applied"),
+                ));
+            };
+            self.model.apply(entry);
+        }
+        Ok(())
+    }
+
+    /// Nodes that applied the same entries have the same rows and sessions, wherever each one's
+    /// base ends. The state changes only with what `states_seen` holds.
+    fn same_state(&mut self, view: &CheckView<'_>) -> Result<(), CheckFail> {
+        // The rows of a base that the harness broke are unknown, and so are the sessions of a node
+        // that has not read its base yet.
+        let states: Vec<(&Node, Option<&Rows>)> = view
             .nodes
             .iter()
             .enumerate()
-            .filter(|(i, _)| alive_at(view, *i))
-            .map(|(_, n)| n)
+            .filter(|(i, n)| alive_at(view, *i) && n.last_applied() > Index(0) && n.knows_state())
+            .filter_map(|(_, n)| match n.base_ref() {
+                None => Some((n, None)),
+                Some(base) => Some((n, Some(&self.bases.get(&base.root)?.rows))),
+            })
             .collect();
-        for (a, left) in alive.iter().enumerate() {
-            for right in alive.iter().skip(a + 1) {
-                if left.last_applied() != right.last_applied() || left.last_applied() == Index(0) {
+        let seen: Vec<_> = states
+            .iter()
+            .map(|(n, _)| {
+                let life = view.life.get(usize::from(n.id().0)).copied().unwrap_or(0);
+                (n.id(), life, n.last_applied(), n.base_ref())
+            })
+            .collect();
+        if seen == self.states_seen {
+            return Ok(());
+        }
+        self.states_seen = seen;
+        for (a, (left, left_base)) in states.iter().enumerate() {
+            for (right, right_base) in states.iter().skip(a + 1) {
+                if left.last_applied() != right.last_applied() {
                     continue;
                 }
-                if left.kv_store() != right.kv_store() || left.idempotency() != right.idempotency()
-                {
+                let same_rows = all_rows(left, *left_base) == all_rows(right, *right_base);
+                if !same_rows || left.sessions() != right.sessions() {
                     return Err(CheckFail::new(
                         CheckName::StateMachineSafety,
                         format!(
-                            "nodes {:?} and {:?} share last_applied {} but KV/idempotency differ",
+                            "nodes {:?} and {:?} share last_applied {} but KV/sessions differ",
                             left.id(),
                             right.id(),
                             left.last_applied().0
@@ -511,6 +693,33 @@ impl Checker {
             }
         }
         Ok(())
+    }
+
+    /// A leader may commit an index only when a majority of disks hold that exact log prefix.
+    fn commit_is_durable(
+        &self,
+        view: &CheckView<'_>,
+        leader: &Node,
+        commit: Index,
+    ) -> Result<(), CheckFail> {
+        let held = view
+            .disks
+            .iter()
+            .filter(|d| self.holds(&d.view(), leader.log(), commit.0))
+            .count();
+        if held * 2 > view.disks.len() {
+            return Ok(());
+        }
+        Err(CheckFail::new(
+            CheckName::CommitNotDurable,
+            format!(
+                "leader {:?} term {} committed index {} held by {held} of {} disks",
+                leader.id(),
+                leader.current_term().0,
+                commit.0,
+                view.disks.len()
+            ),
+        ))
     }
 
     fn match_index_self_fsync(&self, view: &CheckView<'_>) -> Result<(), CheckFail> {
@@ -540,27 +749,29 @@ impl Default for Checker {
     }
 }
 
-/// A leader may commit an index only when a majority of disks hold that exact log prefix.
-fn commit_is_durable(view: &CheckView<'_>, leader: &Node, commit: Index) -> Result<(), CheckFail> {
-    let n = commit.0 as usize;
-    let want = leader.log().entries().get(1..=n);
-    let held = view
-        .disks
-        .iter()
-        .filter(|d| want.is_some() && d.view().log.get(..n) == want)
-        .count();
-    if held * 2 > view.disks.len() {
-        return Ok(());
+/// Whatever base a durable WAL names is durable too, on the disks of crashed nodes as well. What the
+/// harness broke on purpose does not count.
+fn bases_are_durable(view: &CheckView<'_>) -> Result<(), CheckFail> {
+    for (i, disk) in view.disks.iter().enumerate() {
+        let Some(base) = disk.named_base() else {
+            continue;
+        };
+        let held = disk.bases.durable_bytes(base.root).is_some();
+        if !held && !disk.bases.is_broken(base.root) {
+            return Err(CheckFail::new(
+                CheckName::BaseNotDurable,
+                format!("the WAL of node {i} names {base:?}, which is not durable"),
+            ));
+        }
     }
-    Err(CheckFail::new(
-        CheckName::CommitNotDurable,
-        format!(
-            "leader {:?} term {} committed index {n} held by {held} of {} disks",
-            leader.id(),
-            leader.current_term().0,
-            view.disks.len()
-        ),
-    ))
+    Ok(())
+}
+
+/// The rows of the base under the rows written since.
+fn all_rows<'a>(node: &'a Node, base: Option<&'a Rows>) -> BTreeMap<&'a [u8], &'a [u8]> {
+    let base = base.into_iter().flatten();
+    let base = base.map(|(k, v)| (k.as_slice(), v.as_slice()));
+    base.chain(node.recent_rows()).collect()
 }
 
 fn alive_at(view: &CheckView<'_>, i: usize) -> bool {
@@ -647,12 +858,19 @@ mod tests {
             term: Term(term),
             success: true,
             match_index: Index(match_index),
+            round: 1,
+            needs_base: None,
         }
     }
 
+    /// `mem[0]` is the dummy at index 0.
     fn send(msg: &Message, mem: &[LogEntry], disk: &SimDisk) -> Option<CheckName> {
+        let mut log = Log::new();
+        for entry in mem.iter().skip(1) {
+            log.append(entry.clone());
+        }
         Checker::new()
-            .observe_send(NodeId(0), NodeId(1), msg, mem, disk)
+            .observe_send(NodeId(0), NodeId(1), msg, &log, disk)
             .err()
             .map(|e| e.check)
     }

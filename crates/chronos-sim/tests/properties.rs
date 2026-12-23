@@ -5,7 +5,8 @@
 #![cfg_attr(not(feature = "mutants"), allow(unused_imports))]
 
 use chronos_protocol::{
-    ClientId, ClientReq, Cmd, Message, NodeId, RequestId, Role, Timestamp, TIMER_ELECTION,
+    ClientId, ClientReq, Cmd, Message, NodeId, RequestId, Role, SessionId, Timestamp,
+    TIMER_ELECTION,
 };
 use chronos_sim::{CheckName, Cluster, SimConfig};
 
@@ -30,11 +31,21 @@ fn leader_of(cluster: &Cluster) -> Option<NodeId> {
         .find(|&id| cluster.alive(id) && cluster.node(id).is_some_and(|n| n.role() == Role::Leader))
 }
 
+fn open(client: u64) -> ClientReq {
+    ClientReq {
+        client: ClientId(client),
+        request: RequestId(0),
+        cmd: Cmd::OpenSession,
+    }
+}
+
+/// Uses the session of `open`.
 fn put(client: u64, request: u64, key: &[u8], value: &[u8]) -> ClientReq {
     ClientReq {
         client: ClientId(client),
         request: RequestId(request),
         cmd: Cmd::Put {
+            session: SessionId(0),
             key: key.to_vec(),
             value: value.to_vec(),
         },
@@ -179,6 +190,7 @@ fn unplanted_happy_path_passes_all_checks() {
     recover_all(&mut cluster);
     assert_ok(&cluster);
     let leader = leader_of(&cluster).expect("leader");
+    cluster.inject_client(leader, open(1));
     cluster.inject_client(leader, put(1, 1, b"k", b"v"));
     cluster.drain();
     assert_ok(&cluster);
@@ -194,6 +206,9 @@ fn concurrent_put_get_history_is_linearizable() {
     let mut cluster = Cluster::new(11, raft_cfg());
     recover_all(&mut cluster);
     let leader = leader_of(&cluster).expect("leader");
+    cluster.inject_client(leader, open(1));
+    cluster.inject_client(leader, open(2));
+    cluster.drain();
     cluster.inject_client(leader, put(1, 1, b"k", b"a"));
     cluster.inject_client(leader, put(2, 1, b"k", b"b"));
     cluster.drain();
@@ -221,6 +236,7 @@ fn liveness_healthy_cluster_elects_and_commits() {
     recover_all(&mut cluster);
     assert_ok(&cluster);
     let leader = leader_of(&cluster).expect("leader");
+    cluster.inject_client(leader, open(1));
     cluster.inject_client(leader, put(1, 1, b"k", b"v"));
     cluster.drain();
     assert_ok(&cluster);

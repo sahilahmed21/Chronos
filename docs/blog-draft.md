@@ -6,7 +6,7 @@ Status: draft for the author to rewrite in their own voice. Every number below w
 
 A refund agent calls `charge`. The call times out, but the payment provider had already committed it (a timeout after commit). The agent retries without an idempotency key, and the customer is charged twice. Nothing in the agent's output looks wrong; it reports success.
 
-That is the same bug class as a Raft client retrying a `Put` without a request id. In Chronos the idempotency table lives in the state machine (`crates/chronos-protocol/src/kv/machine.rs`), and removing it is one of the six mutants the swarm has to catch.
+That is the same bug class as a Raft client retrying a `Put` without a request id. In Chronos the client sessions live in the state machine (`crates/chronos-protocol/src/kv/machine.rs`), and ignoring them is one of the mutants the swarm has to catch.
 
 ## Make it reproducible
 
@@ -25,7 +25,7 @@ Delta debugging cuts six injected faults to the one that matters, and the tool e
 
 ## Does the checker catch real bugs?
 
-Five planted agent bugs, 2,000 brutal fault schedules: all five detected, and the reference agent produced zero false alarms. Over seeds 1..399 the median shrink went from five faults to one. The same discipline on the Raft side: eleven protocol bugs, five of them real ones this repo had, nine caught within 100,000 seeds and two missed (README, "Oracle detection power"). A checker you have not attacked is a guess.
+Five planted agent bugs, 2,000 brutal fault schedules: all five detected, and the reference agent produced zero false alarms. Over seeds 1..399 the median shrink went from five faults to one. The same discipline on the Raft side: nineteen protocol bugs, five of them real ones this repo had, all caught within 100,000 seeds (README, "Oracle detection power"). A checker you have not attacked is a guess.
 
 ## Reliability is a distribution
 

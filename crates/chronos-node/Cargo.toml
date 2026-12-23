@@ -9,5 +9,9 @@ description = "Production interpreter: real TCP, files, SystemTime."
 [dependencies]
 chronos-protocol = { path = "../chronos-protocol" }
 
+[features]
+# Planted protocol bugs for the end-to-end test (ADR-0002). Never in a real build.
+mutants = ["chronos-protocol/mutants"]
+
 [lints]
 workspace = true
