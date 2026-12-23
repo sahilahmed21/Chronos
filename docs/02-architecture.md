@@ -4,7 +4,7 @@ This is the **constitution** for Chronos. Changing a locked decision after Phase
 
 **Amended 2026-08-18** after a spec self-audit: timer ownership, torn-write reachability, persist-before-send scope, HashMap crate coverage, scheduler keys, WAL/CRC, effect reordering, and enforcement gates are now locked below rather than left as "pick one later."
 
-**Companion docs:** [01-understanding.md](01-understanding.md) (why), [03-research.md](03-research.md) (sources), [00-project-guide.md](00-project-guide.md) (phases and interview bank), [roadmap/README.md](roadmap/README.md) (goals and step-by-step work). Where this file and the original guide disagree, **this file wins**.
+**Companion docs:** [01-understanding.md](01-understanding.md) (why), [03-research.md](03-research.md) (sources), [adr/README.md](adr/README.md) (decisions made since).
 
 ---
 
