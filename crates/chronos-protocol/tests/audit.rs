@@ -1,4 +1,4 @@
-//! Chronos audit, 22 December 2026, against commit d8c104e.
+//! Chronos audit, 22 December 2026, against commit 86bb9c5.
 //! Regression tests for the protocol bugs it found. Each one failed on that commit.
 //! Run: cargo test -p chronos-protocol --release --test audit -- --test-threads=1 --nocapture
 use chronos_protocol::*;
