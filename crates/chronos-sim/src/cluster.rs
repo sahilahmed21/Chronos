@@ -20,6 +20,7 @@ use crate::history::History;
 use crate::net::{Delivery, DropRule, SendOutcome, SimNet};
 use crate::rng::Rng;
 use crate::scheduler::{DropReason, Scheduler, WorldEvent};
+use crate::timeline::{answer, Timeline};
 use crate::trace::Trace;
 
 /// Runs the given event and all resulting delay-0 completions until the disk queue is idle.
@@ -309,6 +310,7 @@ pub struct Cluster {
     held: Vec<WorldEvent>,
     /// Set for the fault-free period after `max_ns`.
     quiet: bool,
+    timeline: Option<Timeline>,
 }
 
 impl Cluster {
@@ -351,6 +353,7 @@ impl Cluster {
             sessions: BTreeMap::new(),
             held: Vec::new(),
             quiet: false,
+            timeline: None,
             cfg,
         };
         for disk in &mut cluster.disks {
@@ -1445,6 +1448,7 @@ impl Cluster {
             other => other,
         };
         if self.is_ghost(&event) {
+            self.show_event(time, &event, true);
             self.dismiss_ghost(&event);
             return;
         }
@@ -1460,6 +1464,7 @@ impl Cluster {
             other => other,
         };
         self.trace.record(time, seq, &event);
+        self.show_event(time, &event, false);
         self.event_seq = seq;
         match event {
             WorldEvent::TimerFired { node, timer, .. } => {
@@ -1539,6 +1544,10 @@ impl Cluster {
             }
             WorldEvent::ClientInject { node, req } => {
                 self.history.invoke(time, seq, &req);
+                if let Some(t) = &mut self.timeline {
+                    let op = self.history.position(req.client, req.request);
+                    t.push(time, "ask", &format!(r#","node":{},"op":{op}"#, node.0));
+                }
                 self.step_node(node, Event::ClientRequest { req });
             }
             WorldEvent::Recover { node } => {
@@ -1564,6 +1573,91 @@ impl Cluster {
             }
         }
         self.run_checks();
+        if self.timeline.is_some() {
+            let snaps = self.node_snapshots();
+            if let Some(t) = &mut self.timeline {
+                t.nodes(time, &snaps);
+            }
+        }
+    }
+
+    /// Records what the run looks like from now on, for `timeline`.
+    pub fn record_timeline(&mut self) {
+        self.timeline = Some(Timeline::default());
+    }
+
+    /// The recorded timeline, with the messages that are still on their way.
+    pub fn timeline(&self) -> Option<Timeline> {
+        let mut t = self.timeline.clone()?;
+        for (_, sent, from, to, msg) in self.net.in_flight() {
+            t.message((sent, self.now()), (from, to), msg, "flying");
+        }
+        Some(t)
+    }
+
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    /// Adds `event` to the timeline before it is applied. A `ghost` never will be.
+    fn show_event(&mut self, at: Timestamp, event: &WorldEvent, ghost: bool) {
+        let Some(t) = &mut self.timeline else {
+            return;
+        };
+        match event {
+            WorldEvent::MessageDeliver {
+                from,
+                to,
+                msg_id,
+                msg,
+            } => {
+                let sent = self.net.sent_at(*msg_id).unwrap_or(at);
+                let fate = if ghost { "down" } else { "ok" };
+                t.message((sent, at), (*from, *to), msg, fate);
+            }
+            _ if ghost => {}
+            WorldEvent::Dropped {
+                from, to, reason, ..
+            } => {
+                let why = match reason {
+                    DropReason::Loss => "loss",
+                    DropReason::Partition => "cut",
+                };
+                let fields = format!(r#","from":{},"to":{},"why":"{why}""#, from.0, to.0);
+                t.push(at, "lost", &fields);
+            }
+            WorldEvent::Partition {
+                from,
+                to,
+                connected,
+                asymmetric,
+            } => {
+                for (a, b) in [(from, to), (to, from)] {
+                    let applies = a == from || !asymmetric;
+                    if applies && self.net.connected(*a, *b) != *connected {
+                        let fields = format!(r#","from":{},"to":{},"up":{connected}"#, a.0, b.0);
+                        t.push(at, "link", &fields);
+                    }
+                }
+            }
+            WorldEvent::Crash { node, .. } => {
+                t.push(at, "crash", &format!(r#","node":{}"#, node.0))
+            }
+            WorldEvent::Recover { node } => t.push(at, "start", &format!(r#","node":{}"#, node.0)),
+            WorldEvent::FailNextFsync { node } | WorldEvent::FailNextAppend { node } => {
+                t.push(at, "bad-disk", &format!(r#","node":{}"#, node.0));
+            }
+            WorldEvent::BaseFault { node, fault } => {
+                let fields = format!(r#","node":{},"fault":"{fault:?}""#, node.0);
+                t.push(at, "bad-base", &fields);
+            }
+            WorldEvent::TimerFired { .. }
+            | WorldEvent::IoComplete { .. }
+            | WorldEvent::BaseDone { .. }
+            | WorldEvent::BlockRead { .. }
+            | WorldEvent::ClientInject { .. }
+            | WorldEvent::ClientToLeader { .. } => {}
+        }
     }
 
     /// Forwards an `Event` to a specific node's state machine, interpreting the resulting `Effect`s.
@@ -1735,6 +1829,12 @@ impl Cluster {
                     self.bump_timer(from, id);
                 }
                 Effect::Reply { to, request, resp } => {
+                    if let Some(t) = &mut self.timeline {
+                        let op = self.history.position(to, request);
+                        let said = answer(&resp);
+                        let fields = format!(r#","node":{},"op":{op},"said":{said}"#, from.0);
+                        t.push(now, "answer", &fields);
+                    }
                     let r = self
                         .history
                         .complete(now, self.event_seq, to, request, resp.clone());

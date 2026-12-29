@@ -1,7 +1,7 @@
 //! ADR-0002: the default build is byte-identical to pre-feature behavior, and
 //! (with `--features mutants`) each deliberate bug is caught by the checkers.
 
-use chronos_sim::{digest_hex, run_seed};
+use chronos_sim::{digest_hex, run_seed, show_seed};
 
 /// Seed 1 without the `mutants` feature. Changes whenever the swarm plan does (last: plan v6,
 /// 2026-12-23, hints); it must be the same with and without the feature.
@@ -12,6 +12,17 @@ fn seed_1_digest_is_unchanged_by_the_mutants_feature() {
     let r = run_seed(1);
     assert!(r.check.is_none());
     assert_eq!(digest_hex(&r.digest), SEED1_DIGEST);
+}
+
+#[test]
+fn recording_a_timeline_changes_nothing() {
+    for seed in 0..100 {
+        let r = run_seed(seed);
+        let (clean, json) = show_seed(seed, None);
+        assert_eq!(clean, r.check.is_none());
+        let digest = format!(r#""digest":"{}""#, digest_hex(&r.digest));
+        assert!(json.contains(&digest), "seed {seed}");
+    }
 }
 
 #[cfg(not(feature = "mutants"))]
@@ -25,7 +36,7 @@ fn selecting_a_mutant_without_the_feature_panics() {
 #[cfg(feature = "mutants")]
 mod with_mutants {
     use chronos_protocol::Mutant;
-    use chronos_sim::{run_seed, run_seed_mutant, CheckName};
+    use chronos_sim::{run_seed, run_seed_mutant, show_seed, CheckName};
 
     fn first_detection(m: Mutant, seeds: u64) -> Option<(u64, CheckName)> {
         (1..=seeds).find_map(|s| run_seed_mutant(s, m).check.map(|c| (s, c.check)))
@@ -99,6 +110,10 @@ mod with_mutants {
         for (m, seed, want) in pinned {
             let got = run_seed_mutant(seed, m).check.map(|c| c.check);
             assert_eq!(got, Some(want), "{} seed {seed}", m.name());
+            // The page can always point at the answer that was wrong.
+            let (_, json) = show_seed(seed, Some(m));
+            let blames = !json.contains(r#""op":null}"#);
+            assert_eq!(blames, want == CheckName::Linearizability, "{}", m.name());
         }
     }
 }

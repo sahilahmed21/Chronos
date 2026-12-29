@@ -16,7 +16,8 @@ use chronos_protocol::Mutant;
 use chronos_sim::{
     aggregate_coverage, digest_hex, fail_file_header, format_coverage_table, format_fail_file,
     format_min_schedule, format_planned_schedule, format_replay_line, minify, run_seed,
-    run_seed_mutant_with, verify_replay, Coverage, MinResult, MinifyOutcome, RunReport, Workload,
+    run_seed_mutant_with, show_seed, verify_replay, Coverage, MinResult, MinifyOutcome, RunReport,
+    Workload,
 };
 
 /// Main entrypoint for the `chronos-sim` CLI harness.
@@ -35,6 +36,7 @@ const USAGE: &str = "\
 chronos-sim --seed <u64> [--out <dir>]
 chronos-sim --seeds <n> [--start <u64>] [--out <dir>] [--coverage]
 chronos-sim --mutant <name> --seeds <n> [--start <u64>] [--ops <n<=40>] [--keys <1..=8>] [--horizon-ms <n>]   (needs --features mutants)
+chronos-sim --timeline --seed <u64> [--mutant <name>]   (JSON of one run, for the page in web/)
 chronos-sim --replay <file>
 chronos-sim --minify --seed <u64> [--out <dir>]
 
@@ -59,6 +61,10 @@ enum Cmd {
         count: u64,
         workload: Workload,
     },
+    Timeline {
+        seed: u64,
+        mutant: Option<Mutant>,
+    },
     Replay {
         path: PathBuf,
     },
@@ -76,6 +82,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cmd, String> {
     let mut replay = None;
     let mut minify_mode = false;
     let mut coverage = false;
+    let mut timeline = false;
     let mut mutant = None;
     let mut workload = Workload::default();
     let mut out = PathBuf::from(".");
@@ -99,6 +106,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cmd, String> {
             }
             "--coverage" => {
                 coverage = true;
+            }
+            "--timeline" => {
+                timeline = true;
             }
             "--mutant" => {
                 let name = next(&mut it, "--mutant")?;
@@ -137,10 +147,19 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cmd, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
+    if mutant.is_some() && !cfg!(feature = "mutants") {
+        return Err("--mutant requires building with --features mutants".into());
+    }
+    if timeline {
+        let extra = seeds.is_some() || replay.is_some() || coverage || minify_mode;
+        return match seed {
+            Some(seed) if !extra && workload == Workload::default() => {
+                Ok(Cmd::Timeline { seed, mutant })
+            }
+            _ => Err("--timeline takes only --seed and --mutant".into()),
+        };
+    }
     if let Some(mutant) = mutant {
-        if !cfg!(feature = "mutants") {
-            return Err("--mutant requires building with --features mutants".into());
-        }
         let count = seeds.ok_or_else(|| "--mutant requires --seeds".to_string())?;
         if count == 0 || seed.is_some() || replay.is_some() || coverage || minify_mode {
             return Err("--mutant takes only --seeds (>0) and --start".into());
@@ -286,6 +305,11 @@ fn run_cmd(cmd: Cmd) -> ExitCode {
             } else {
                 ExitCode::from(1)
             }
+        }
+        Cmd::Timeline { seed, mutant } => {
+            let (clean, json) = show_seed(seed, mutant);
+            println!("{json}");
+            ExitCode::from(u8::from(!clean))
         }
         Cmd::Replay { path } => {
             let bytes = match fs::read(&path) {
@@ -497,6 +521,24 @@ mod tests {
     fn parse_coverage_requires_seeds() {
         assert!(parse_args(["--coverage".into()]).is_err());
         assert!(parse_args(["--seed".into(), "1".into(), "--coverage".into()]).is_err());
+    }
+
+    #[test]
+    fn parse_timeline_takes_only_a_seed_and_a_mutant() {
+        let parse = |args: &str| parse_args(args.split(' ').map(String::from));
+        assert!(matches!(
+            parse("--timeline --seed 7"),
+            Ok(Cmd::Timeline {
+                seed: 7,
+                mutant: None
+            })
+        ));
+        let planted = parse("--timeline --seed 7 --mutant get-from-memory");
+        assert_eq!(planted.is_ok(), cfg!(feature = "mutants"));
+        assert!(parse("--timeline").is_err());
+        assert!(parse("--timeline --seeds 7").is_err());
+        assert!(parse("--timeline --seed 7 --coverage").is_err());
+        assert!(parse("--timeline --seed 7 --ops 9").is_err());
     }
 
     #[test]

@@ -13,6 +13,7 @@ struct InFlight {
     from: NodeId,
     to: NodeId,
     msg: Message,
+    sent_at: Timestamp,
 }
 
 pub struct Delivery {
@@ -156,6 +157,7 @@ impl SimNet {
                 from,
                 to,
                 msg: msg.clone(),
+                sent_at: now,
             },
         );
         SendOutcome::Deliver(Delivery {
@@ -177,6 +179,19 @@ impl SimNet {
         delay_ns: u64,
     ) -> SendOutcome {
         self.send(from, to, msg, now, delay_ns, false)
+    }
+
+    /// Every message on its way: when it was sent, from where, to where.
+    pub fn in_flight(
+        &self,
+    ) -> impl Iterator<Item = (MsgId, Timestamp, NodeId, NodeId, &Message)> + '_ {
+        self.inflight
+            .iter()
+            .map(|(id, m)| (*id, m.sent_at, m.from, m.to, &m.msg))
+    }
+
+    pub fn sent_at(&self, msg_id: MsgId) -> Option<Timestamp> {
+        self.inflight.get(&msg_id).map(|m| m.sent_at)
     }
 
     pub fn take(&mut self, msg_id: MsgId) -> Option<(NodeId, NodeId, Message)> {

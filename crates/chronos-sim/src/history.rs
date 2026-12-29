@@ -126,6 +126,48 @@ impl History {
             .is_some_and(|resp| !is_definite_fail(resp))
     }
 
+    /// The place of an operation in `ops`.
+    pub fn position(&self, client: ClientId, request: RequestId) -> usize {
+        let key = (client, request);
+        self.order.iter().position(|k| *k == key).unwrap_or(0)
+    }
+
+    /// Every operation in the order of its first attempt: who asked what and when, and the final
+    /// answer if there is one.
+    pub fn ops(
+        &self,
+    ) -> impl Iterator<Item = (ClientId, &Cmd, Timestamp, Option<(Timestamp, &ClientResp)>)> + '_
+    {
+        self.order.iter().map(|key| {
+            let op = &self.ops[key];
+            let answer = op.complete.map(|c| c.0).zip(op.result.as_ref());
+            (key.0, &op.cmd, op.invoke.0, answer)
+        })
+    }
+
+    /// The place in `ops` of the first answer that no order of the operations can explain. Before
+    /// it the history had an order, and nothing that comes later can give it one again.
+    pub fn first_impossible_answer(&self) -> Option<usize> {
+        let mut answers: Vec<_> = self
+            .ops
+            .iter()
+            .filter_map(|(key, op)| Some((op.complete?, *key)))
+            .collect();
+        answers.sort_unstable();
+        let (_, key) = answers.into_iter().find(|last| {
+            let mut then = self.clone();
+            then.order.retain(|k| then.ops[k].invoke <= last.0);
+            for (key, op) in &mut then.ops {
+                if op.complete.is_some_and(|c| (c, *key) > *last) {
+                    op.complete = None;
+                    op.result = None;
+                }
+            }
+            then.linearizable().is_err()
+        })?;
+        Some(self.position(key.0, key.1))
+    }
+
     pub fn linearizable(&self) -> Result<(), CheckFail> {
         if self.ops.len() > MAX_OPS {
             return Err(CheckFail::new(
@@ -510,6 +552,33 @@ mod tests {
         }
         let e = h.linearizable().unwrap_err();
         assert!(e.detail.contains("\"b\""), "{}", e.detail);
+    }
+
+    #[test]
+    fn the_first_impossible_answer_is_the_stale_read_and_not_a_later_one() {
+        let mut h = History::new();
+        let mut at = 0;
+        // Puts of a and b, then reads of b, a (stale) and b again.
+        for (i, value) in [b"a", b"b", b"b", b"a", b"b"].iter().enumerate() {
+            let i = i as u64;
+            let req = if i < 2 {
+                put_req(i, *value)
+            } else {
+                get_req(2, i)
+            };
+            h.invoke(Timestamp(at), at, &req);
+            h.complete(
+                Timestamp(at + 1),
+                at + 1,
+                req.client,
+                req.request,
+                ok(*value),
+            )
+            .unwrap();
+            at += 2;
+            let stale_seen = i >= 3;
+            assert_eq!(h.first_impossible_answer(), stale_seen.then_some(3));
+        }
     }
 
     #[test]
