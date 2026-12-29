@@ -216,6 +216,16 @@ impl Cluster {
         self.running[node] = Some(child);
     }
 
+    /// Like `max_file` of `run`, for a node that runs already.
+    pub fn limit_files(&self, node: usize, max_file: u64) {
+        let pid = self.pid(node).unwrap();
+        let status = Command::new("prlimit")
+            .args([format!("--pid={pid}"), format!("--fsize={max_file}")])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+    }
+
     fn container(&self) -> String {
         format!(
             "chronos-{}",
