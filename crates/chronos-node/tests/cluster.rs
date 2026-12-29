@@ -131,25 +131,18 @@ fn cause(fault: Fault, cluster: &mut Cluster, random: &mut Random) {
             }
         }
         Fault::FullDisk => {
-            let before = count(cluster, "halt");
-            let until = Instant::now() + Duration::from_secs(30);
-            // Usually once. But if the node fell behind, it needs a base, for which there is no
-            // room. That fails again and again and hurts nobody, but its log does not grow. And if
-            // its log is too long already, it fails to start instead.
-            while count(cluster, "halt") == before {
-                assert!(
-                    Instant::now() < until,
-                    "never halted: {}",
-                    cluster.describe()
-                );
-                cluster.kill(either);
-                cluster.run(either, Some(FULL_DISK));
-                let status = cluster.wait_for_exit(either, Duration::from_secs(4));
-                assert!(status.is_none_or(|s| s.code() == Some(1)), "{status:?}");
-                cluster.kill(either);
-                cluster.run(either, None);
-                cluster.wait_until_whole();
-            }
+            // Filled while the node runs and is up to date, so that its log grows until it halts.
+            cluster.limit_files(either, FULL_DISK);
+            let status = cluster.wait_for_exit(either, Duration::from_secs(30));
+            let halted = status.is_some_and(|s| s.code() == Some(1));
+            assert!(halted, "{status:?}: {}", cluster.describe());
+            // Started on the full disk it may fail at once. Or it fell behind and needs a base, for
+            // which there is no room. That fails again and again and hurts nobody.
+            cluster.run(either, Some(FULL_DISK));
+            let status = cluster.wait_for_exit(either, Duration::from_secs(2));
+            assert!(status.is_none_or(|s| s.code() == Some(1)), "{status:?}");
+            cluster.kill(either);
+            cluster.run(either, None);
         }
     }
 }
