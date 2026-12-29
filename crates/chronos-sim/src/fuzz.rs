@@ -16,6 +16,7 @@ use crate::cluster::{Cluster, SimConfig};
 use crate::hints::{HintFault, HINT_FAULTS};
 use crate::rng::Rng;
 use crate::scheduler::WorldEvent;
+use crate::timeline::{answer, cmd_fields, quote};
 use crate::trace::digest_hex;
 
 const MAX_CLIENT_OPS: usize = 40;
@@ -529,6 +530,64 @@ fn drain_plan_with(
     skip_vote_persist: &[(NodeId, bool)],
     all_nodes: Option<Mutant>,
 ) -> Cluster {
+    let mut cluster = plan_cluster(seed, cfg, extras, skip_vote_persist, all_nodes);
+    cluster.drain_horizon();
+    cluster
+}
+
+/// Runs `seed` like `run_seed` or `run_seed_mutant`, and returns whether every check passed and
+/// what happened, as JSON for the page in `web/`.
+pub fn show_seed(seed: u64, mutant: Option<Mutant>) -> (bool, String) {
+    let plan = swarm_plan(seed);
+    let mut cluster = plan_cluster(seed, &plan.cfg, &plan.extras, &[], mutant);
+    cluster.record_timeline();
+    cluster.drain_horizon();
+    let history = cluster.history();
+    let ops: Vec<String> = history
+        .ops()
+        .map(|(client, cmd, start, end)| {
+            let end = end.map_or_else(String::new, |(at, resp)| {
+                format!(r#","end":{},"said":{}"#, at.0, answer(resp))
+            });
+            let (client, cmd) = (client.0, cmd_fields(cmd));
+            format!(r#"{{"client":{client},{cmd},"start":{}{end}}}"#, start.0)
+        })
+        .collect();
+    let fail = cluster.check_fail().map_or_else(
+        || "null".to_string(),
+        |fail| {
+            let op = match fail.check {
+                CheckName::Linearizability => history.first_impossible_answer(),
+                _ => None,
+            };
+            let op = op.map_or_else(|| "null".to_string(), |op| op.to_string());
+            let (check, detail) = (fail.check.as_label(), quote(&fail.detail));
+            format!(r#"{{"check":"{check}","detail":{detail},"op":{op}}}"#)
+        },
+    );
+    // The seed is a string because a number in JavaScript cannot hold every u64.
+    let json = format!(
+        r#"{{"seed":"{seed}","bug":{},"nodes":{},"digest":"{}","calm":{},"end":{},"fail":{fail},
+"ops":[{}],
+"events":[{}]}}"#,
+        mutant.map_or_else(|| "null".to_string(), |m| quote(m.name())),
+        plan.cfg.n,
+        digest_hex(&cluster.digest()),
+        plan.cfg.max_ns,
+        cluster.now().0,
+        ops.join(",\n"),
+        cluster.timeline().unwrap_or_default().events(),
+    );
+    (cluster.check_fail().is_none(), json)
+}
+
+fn plan_cluster(
+    seed: u64,
+    cfg: &SimConfig,
+    extras: &[(Timestamp, WorldEvent)],
+    skip_vote_persist: &[(NodeId, bool)],
+    all_nodes: Option<Mutant>,
+) -> Cluster {
     let mut cluster = Cluster::new(seed, cfg.clone());
     for (id, yes) in skip_vote_persist {
         cluster.set_skip_vote_persist(*id, *yes);
@@ -544,7 +603,6 @@ fn drain_plan_with(
     for (at, event) in extras {
         cluster.inject_at(*at, event.clone());
     }
-    cluster.drain_horizon();
     cluster
 }
 

@@ -4,6 +4,8 @@
 
 [![CI](https://github.com/sahilahmed21/Chronos/actions/workflows/ci.yml/badge.svg)](https://github.com/sahilahmed21/Chronos/actions/workflows/ci.yml)
 
+**[Try it in your browser](https://sahilahmed21.github.io/Chronos/):** plant a bug, watch the cluster give a wrong answer, and share the exact run as a link.
+
 ## Real bugs found
 
 A review on 2026-12-22 found seven protocol bugs. All are fixed, each has a regression test in [`crates/chronos-protocol/tests/audit.rs`](crates/chronos-protocol/tests/audit.rs), and the first five below are now mutants.
@@ -159,6 +161,18 @@ docker run --rm -v c:/projects/Chronos:/work -w /work -e RUST_TEST_THREADS=1 \
 
 ## Demo
 
+### In a browser
+
+Live at <https://sahilahmed21.github.io/Chronos/>. To run it from a clone:
+
+```bash
+rustup target add wasm32-wasip1
+scripts/build-web.sh
+python3 -m http.server --directory web 8000      # http://localhost:8000
+```
+
+Pick one of the 19 mutants and a seed, watch the cluster until the check fires, and share the run as a link. It is the same simulator, compiled to WebAssembly, and CI compares the two byte for byte ([ADR-0006](docs/adr/0006-simulator-in-the-browser.md)).
+
 ### Deterministic seed
 
 ```bash
@@ -249,6 +263,7 @@ Persists to a local WAL file and serves Put/Get through the same `step` function
 | Batch | `cargo run -p chronos-sim --release -- --seeds N --start 1 --out traces --coverage` |
 | Replay | `cargo run -p chronos-sim --release -- --replay traces/fail-<S>.trace` |
 | Minify | `cargo run -p chronos-sim --release -- --minify --seed <S> --out traces` |
+| One run as JSON | `cargo run -p chronos-sim --release --features mutants -- --timeline --seed <S> [--mutant NAME]` |
 | Tests | `cargo test --workspace --release` |
 | One node | `chronos-node serve --id N --data DIR [--listen ADDR] [--clients ADDR] [--peer ID=ADDR]... [--build-bytes N] [--cache-bytes N] [--election-ms N]` |
 | Client | `chronos-node client ADDR[,ADDR]... get KEY \| put KEY VALUE \| stats` |

@@ -14,6 +14,7 @@ pub mod model;
 pub mod net;
 pub mod rng;
 pub mod scheduler;
+pub mod timeline;
 pub mod trace;
 
 pub use bases::BaseFault;
@@ -25,9 +26,9 @@ pub use fuzz::{
     aggregate_coverage, coverage_flags, coverage_observed_flags, coverage_profile_flags,
     encode_config, fail_file_header, format_coverage_table, format_fail_file,
     format_planned_schedule, format_replay_line, run_plan, run_seed, run_seed_mutant,
-    run_seed_mutant_with, seed_from_fail_file, swarm_plan, swarm_plan_with, verify_replay,
-    Coverage, CoverageSummary, FailFileHeader, FaultConfig, Profile, ReplayVerdict, RunReport,
-    SwarmPlan, Workload,
+    run_seed_mutant_with, seed_from_fail_file, show_seed, swarm_plan, swarm_plan_with,
+    verify_replay, Coverage, CoverageSummary, FailFileHeader, FaultConfig, Profile, ReplayVerdict,
+    RunReport, SwarmPlan, Workload,
 };
 pub use hints::{HintFault, HINT_FAULTS};
 pub use history::History;

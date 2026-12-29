@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Chronos: break a database in your browser</title>
+<meta name="description" content="Plant a bug in a Raft database, watch the cluster give a wrong answer, and share the exact run as a link.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header>
+  <h1>Break a database in your browser</h1>
+  <p>This is a cluster of <a href="https://github.com/sahilahmed21/Chronos">Chronos</a> nodes under crashes, cut links and lost messages. Plant a bug and see it get caught. The code is the real simulator, compiled to WebAssembly, so the same bug and seed always give the same run.</p>
+</header>
+
+<main>
+  <form id="controls">
+    <label class="wide">Bug <select id="bug"></select></label>
+    <label>Seed <input id="seed" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="20"></label>
+    <button type="submit">Run</button>
+    <button type="button" id="find">Find next failing seed</button>
+    <button type="button" id="share">Copy link</button>
+  </form>
+  <p id="about"></p>
+  <p id="notice" role="status"></p>
+
+  <section id="verdict" aria-live="polite" hidden>
+    <h2 id="verdict-title"></h2>
+    <p id="verdict-text"></p>
+    <p id="verdict-detail"></p>
+    <div id="jumps"></div>
+  </section>
+
+  <div id="run" hidden>
+    <section id="transport" aria-label="Playback">
+      <button type="button" id="play">Play</button>
+      <button type="button" id="back">Step back</button>
+      <button type="button" id="next">Step on</button>
+      <input type="range" id="scrub" min="0" step="any" aria-label="Time in the run">
+      <output id="clock"></output>
+      <label>Speed <select id="speed">
+        <option value="0.02">1/50</option>
+        <option value="0.1" selected>1/10</option>
+        <option value="0.5">1/2</option>
+        <option value="1">1</option>
+      </select></label>
+    </section>
+
+    <div id="stage">
+      <section>
+        <h2>Cluster</h2>
+        <svg id="cluster" viewBox="0 0 420 330" role="img" aria-label="Nodes and the messages between them. The table below gives the same state as text."></svg>
+        <p class="legend"><span class="key vote"></span>vote <span class="key entries"></span>new entries <span class="key beat"></span>heartbeat <span class="key base"></span>base file <span class="key reply"></span>reply <span class="cross">&#215;</span>lost</p>
+        <table>
+          <thead><tr><th>Node</th><th>Role</th><th>Term</th><th>Log</th><th>On disk</th><th>Committed</th></tr></thead>
+          <tbody id="nodes"></tbody>
+        </table>
+      </section>
+      <section>
+        <h2>What happened</h2>
+        <ol id="log"></ol>
+      </section>
+    </div>
+
+    <section>
+      <h2 id="ops-title"></h2>
+      <svg id="ops" role="img" aria-labelledby="ops-title"></svg>
+      <p class="legend"><span class="bar put"></span>write <span class="bar get"></span>read <span class="bar open"></span>no final answer <span class="bar wrong"></span>impossible answer</p>
+    </section>
+
+    <section>
+      <h2>The same run on your machine</h2>
+      <pre id="command"></pre>
+      <p>It prints what this page draws. Run fingerprint: <code id="digest"></code></p>
+    </section>
+  </div>
+</main>
+</body>
+</html>

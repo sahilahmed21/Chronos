@@ -79,6 +79,11 @@ jobs:
       - name: Determinism gates (HashMap / host I/O)
         run: bash scripts/check-determinism-gates.sh
 
+      - name: Browser build behaves like the native one (ADR-0006)
+        run: |
+          rustup target add wasm32-wasip1
+          scripts/build-web.sh
+
       - name: Swarm seed range
         id: swarm
         run: |

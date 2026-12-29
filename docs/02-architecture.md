@@ -188,6 +188,7 @@ src/
   history.rs             # client invoke/ok/fail for linearizability
   fuzz.rs                # swarm: seed → config → run
   minify.rs              # delta-debug the trace / fault schedule
+  timeline.rs            # one run as JSON for the page in web/ (ADR-0006)
 ```
 
 ---
