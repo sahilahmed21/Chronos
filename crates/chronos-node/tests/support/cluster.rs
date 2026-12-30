@@ -86,6 +86,8 @@ pub struct Options {
     /// all the time. It is started again whenever it ends, and must not be killed: its disk goes
     /// with it. Runs in a container of the image `CHRONOS_E2E_IMAGE`.
     pub small_disk: Option<(usize, usize)>,
+    /// Every node records what it is given, for `recording`.
+    pub record: bool,
 }
 
 const ON_A_SMALL_DISK: &str = r#"
@@ -202,6 +204,9 @@ impl Cluster {
             let peer = format!("{to}={}", self.link_addr(node, to));
             command.args(["--peer", &peer]);
         }
+        if self.options.record {
+            command.arg("--record").arg(self.dir.join("recording"));
+        }
         if let Some(mutant) = &self.options.mutant {
             command.args(["--mutant", mutant]);
         }
@@ -281,6 +286,19 @@ impl Cluster {
         }
     }
 
+    /// What each process recorded so far, and how many bytes that is.
+    pub fn recording(&self) -> Vec<Vec<u8>> {
+        let files = fs::read_dir(self.dir.join("recording")).unwrap();
+        let mut parts: Vec<PathBuf> = files.map(|f| f.unwrap().path()).collect();
+        parts.sort();
+        let mut processes: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+        for part in parts {
+            let process = processes.entry(part.with_extension("")).or_default();
+            process.extend(fs::read(part).unwrap());
+        }
+        processes.into_values().collect()
+    }
+
     pub fn stats(&self, node: usize) -> Option<BTreeMap<String, String>> {
         let text = Client::stats(self.addr(node, 7400)).ok()?;
         let pairs = text.lines().filter_map(|line| line.split_once(' '));
@@ -329,11 +347,21 @@ impl Cluster {
             return false;
         };
         let (term, commit) = (&leader["term"], number(&leader, "commit"));
-        (0..NODES).all(|node| {
+        let caught_up = |node| {
             self.stats(node).is_some_and(|stats| {
                 stats["base_usable"] == "true"
                     && &stats["term"] == term
                     && number(&stats, "applied") >= commit
+            })
+        };
+        // The others hear of a commit with the next message, which may be a heartbeat away.
+        (0..NODES).all(|node| {
+            (0..10).any(|_| {
+                let done = caught_up(node);
+                if !done {
+                    thread::sleep(POLL);
+                }
+                done
             })
         })
     }

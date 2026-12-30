@@ -9,20 +9,24 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::net::{SocketAddr, TcpListener};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chronos_protocol::recording::Header;
+use chronos_protocol::wal::record::named_base;
 use chronos_protocol::{
-    BlockSource, ClientError, ClientId, ClientReq, ClientResp, Counters, Effect, Event, IoError,
-    IoOp, Limits, Message, Mutant, Node, NodeId, RequestId, Role, Term,
+    BaseFiles, BlockSource, ClientError, ClientId, ClientReq, ClientResp, Counters, Effect, Event,
+    IoError, IoOp, Limits, Message, Mutant, Node, NodeId, RequestId, Role, Term,
 };
 
+use crate::bases::BaseDir;
 use crate::disk::{replace, sync_parent_dir, FileDisk};
 use crate::hint::BlockCache;
 use crate::net::{self, Outbox};
 use crate::queue::Queue;
+use crate::record::{was_recorded, Recorder};
 use crate::timer::Timers;
 use crate::wire::{encode_answer, frame, Request, MAX_PEER_FRAME};
 use crate::workers::{self, BaseWork, BlockWork, Workers};
@@ -47,6 +51,8 @@ pub struct Config {
     pub election: Duration,
     /// A planted bug. Refused by a build without the `mutants` feature.
     pub mutant: Option<Mutant>,
+    /// Where to write down everything this node is given, to run it again (ADR-0007).
+    pub record: Option<PathBuf>,
 }
 
 pub enum Input {
@@ -85,6 +91,10 @@ pub fn run(config: &Config) -> io::Result<()> {
     let (disk, durable) = FileDisk::open(&wal)?;
     let inbox = Arc::new(Queue::new(INBOX));
     let workers = workers::start(disk, &wal, &inbox)?;
+    let recorder = match &config.record {
+        Some(dir) => Some(start_recording(config, dir, &wal, &durable)?),
+        None => None,
+    };
 
     let ids: Vec<NodeId> = config.peers.keys().copied().collect();
     let peers = TcpListener::bind(config.listen)?;
@@ -104,6 +114,7 @@ pub fn run(config: &Config) -> io::Result<()> {
     node.set_mutant(config.mutant);
     let mut server = Server {
         node,
+        recorder,
         inbox,
         workers,
         links,
@@ -123,6 +134,37 @@ pub fn run(config: &Config) -> io::Result<()> {
     loop {
         server.turn()?;
     }
+}
+
+fn start_recording(
+    config: &Config,
+    dir: &PathBuf,
+    wal: &Path,
+    durable: &[u8],
+) -> io::Result<Recorder> {
+    // Running the node again rebuilds every base but the one it found, unless that one was built
+    // by a process that was recorded too.
+    let base = match named_base(durable) {
+        Some(base) if !was_recorded(dir, config.id.0)? => {
+            let mut files = BaseDir::beside(wal);
+            let bytes = files
+                .size(base.root)
+                .and_then(|len| files.read(base.root, 0, len as usize));
+            // Without its file, the node finds out by itself that it is gone.
+            bytes.ok().map(|bytes| (base.root, bytes))
+        }
+        _ => None,
+    };
+    let header = Header {
+        node: config.id,
+        peers: config.peers.keys().copied().collect(),
+        started: 0,
+        election: config.election.as_micros() as u64,
+        build_bytes: config.build_bytes as u64,
+        mutant: config.mutant.map(|m| m.name().to_owned()),
+        base,
+    };
+    Recorder::start(dir, header)
 }
 
 /// Ties the data directory to this node of this cluster. Its votes and entries are promises that one
@@ -148,6 +190,7 @@ fn claim(config: &Config) -> io::Result<()> {
 
 struct Server {
     node: Node,
+    recorder: Option<Recorder>,
     inbox: Arc<Queue<Input>>,
     workers: Workers,
     links: BTreeMap<NodeId, Outbox>,
@@ -228,7 +271,16 @@ impl Server {
         let mut next = Some(event);
         let mut answered = VecDeque::new();
         while let Some(event) = next {
-            for effect in self.node.step(event) {
+            if let Some(recorder) = &mut self.recorder {
+                recorder.event(&event);
+            }
+            let effects = self.node.step(event);
+            if let Some(Err(e)) = self.recorder.as_mut().map(|r| r.effects(&effects)) {
+                // The cluster matters more than its recording.
+                self.recorder = None;
+                self.log(format_args!("event=recording_stopped error={:?}", e.kind()));
+            }
+            for effect in effects {
                 if let Some(event) = self.perform(effect)? {
                     answered.push_back(event);
                 }
@@ -431,6 +483,7 @@ mod tests {
         let workers = workers::start(disk, &dir.join("wal"), &inbox).unwrap();
         let mut server = Server {
             node: Node::new(NodeId(0), vec![NodeId(1), NodeId(2)]),
+            recorder: None,
             inbox,
             workers,
             links: BTreeMap::new(),

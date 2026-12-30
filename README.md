@@ -6,6 +6,8 @@
 
 **[Try it in your browser](https://sahilahmed21.github.io/Chronos/):** plant a bug, watch the cluster give a wrong answer, and share the exact run as a link.
 
+**Rewind a real cluster:** nodes started with `--record` can be run again on another machine, with the bug fixed or a message late, to see the first decision that changes. See [Rewind](#rewind-a-real-cluster).
+
 ## Real bugs found
 
 A review on 2026-12-22 found seven protocol bugs. All are fixed, each has a regression test in [`crates/chronos-protocol/tests/audit.rs`](crates/chronos-protocol/tests/audit.rs), and the first five below are now mutants.
@@ -172,6 +174,26 @@ python3 -m http.server --directory web 8000      # http://localhost:8000
 ```
 
 Pick one of the 19 mutants and a seed, watch the cluster until the check fires, and share the run as a link. It is the same simulator, compiled to WebAssembly, and CI compares the two byte for byte ([ADR-0006](docs/adr/0006-simulator-in-the-browser.md)).
+
+### Rewind a real cluster
+
+Add `--record <dir>` to each node, and put the files of all nodes into one directory. Then:
+
+```bash
+cargo run -p chronos-sim --release -- --pack <dir> run.chronos     # one file from all recordings
+cargo run -p chronos-sim --release -- --rewind run.chronos         # the same steps again, answers judged
+cargo run -p chronos-sim --release -- --rewind run.chronos --fix   # without a planted bug (needs --features mutants)
+cargo run -p chronos-sim --release -- --rewind run.chronos --late <step> --by 1500   # one message 1.5 s late
+```
+
+`--fix` turns off a planted bug. Code that you changed yourself is compared the same way, without the flag. Or open the file in `web/rewind.html`, which starts with an example: a leader that was cut off goes on answering from memory, 94 reads get impossible answers, and with the fix the first read asks the other nodes instead.
+
+Measured on one laptop (Linux in WSL, 16 clients, 2026-12-31):
+
+- A recording is about 60 bytes a step: 11 MB for 31 s of a three-node cluster under nine kinds of fault, which replays in 1.2 s.
+- Recording showed no cost above the noise of the machine. Over 20 pairs of runs, recorded over plain throughput had a median of 1.09 for writes and 1.02 for reads, and half the pairs were between 0.90 and 1.28. A cost of a few percent would not be visible.
+
+A recording starts with the process, has no rotation and is held in memory to replay, so it is for minutes and not for days. It holds every key and value in plain text. What the replay cannot do is listed in [ADR-0007](docs/adr/0007-record-and-rewind.md). Repeat the measurement with `cargo test -p chronos-node --release --test cluster measure_the_cost -- --ignored --nocapture`.
 
 ### Deterministic seed
 

@@ -14,6 +14,12 @@ compiled.catch(() => {});
 self.onmessage = async ({ data }) => {
   try {
     const module = await compiled;
+    if (data.recording) {
+      const { code, out, err } = run(module, ["--rewind", "-", "--json", ...data.args], data.recording);
+      if (code > 1) throw new Error(err.trim());
+      self.postMessage({ rewound: JSON.parse(out), job: data.job });
+      return;
+    }
     const seed = data.find ? search(module, data) : data.seed;
     if (seed === null) {
       self.postMessage({ exhausted: true });

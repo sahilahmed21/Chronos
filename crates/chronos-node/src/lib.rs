@@ -8,6 +8,7 @@ pub mod disk;
 mod hint;
 mod net;
 mod queue;
+mod record;
 pub mod server;
 mod timer;
 mod wire;

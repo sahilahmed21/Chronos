@@ -23,6 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chronos_node::client::{Client, Error};
+use chronos_sim::rewind::{self, bundle, Outcome, Recording};
 
 use cluster::{number, Cluster, Options, CUT, NODES, OPEN, STALL};
 use workload::{Random, Report, Workload};
@@ -35,6 +36,7 @@ fn options(mutant: Option<String>) -> Options {
         election_ms: 300,
         mutant,
         small_disk: None,
+        record: true,
     }
 }
 
@@ -160,14 +162,50 @@ fn read_everything(cluster: &mut Cluster, workload: &Workload) {
     cluster.wait_until_whole();
 }
 
+/// Kills all nodes and runs what they recorded again.
+fn run_again(cluster: &mut Cluster, fix: bool) -> Outcome {
+    (0..NODES).for_each(|node| cluster.kill(node));
+    let processes = cluster.recording();
+    let bytes: usize = processes.iter().map(Vec::len).sum();
+    if let Ok(file) = std::env::var("CHRONOS_E2E_KEEP") {
+        std::fs::write(file, bundle(&processes)).unwrap();
+    }
+    let started = Instant::now();
+    let processes: Vec<&[u8]> = processes.iter().map(Vec::as_slice).collect();
+    let recording = Recording::read(&processes).unwrap();
+    assert_eq!(recording.gap, None);
+    let options = rewind::Options {
+        fix,
+        ..rewind::Options::default()
+    };
+    let outcome = rewind::rewind(&recording, &options).unwrap();
+    println!(
+        "recorded {} processes, {:.1} s, {:.2} MB. {} of {} steps are the same again, {} wrong \
+         answers, in {:?}",
+        recording.processes(),
+        recording.end() as f64 / 1e6,
+        bytes as f64 / 1e6,
+        outcome.same,
+        recording.len(),
+        outcome.wrong.len(),
+        started.elapsed(),
+    );
+    if let Some(told) = &outcome.changed {
+        println!("the first that differs: {told}");
+    } else {
+        assert_eq!(outcome.same, recording.len());
+    }
+    outcome
+}
+
 /// Runs clients through faults of these kinds and returns what they saw, and how often each event
-/// was logged.
+/// was logged. What the nodes recorded must give the same steps again.
 fn run(
     mut cluster: Cluster,
     kinds: &[Fault],
     length: Duration,
     seed: u64,
-) -> (Report, BTreeMap<String, usize>) {
+) -> (Report, BTreeMap<String, usize>, Cluster) {
     println!("seed {seed}, {length:?} of faults");
     let mut random = Random::new(seed);
     cluster.wait_until_whole();
@@ -198,7 +236,7 @@ fn run(
     let (report, events) = (workload.finish(), cluster.events());
     let caused: Vec<_> = kinds.iter().zip(caused).collect();
     println!("faults: {caused:?}\nevents: {events:?}\nanswers: {report:?}");
-    (report, events)
+    (report, events, cluster)
 }
 
 #[test]
@@ -208,8 +246,11 @@ fn no_client_sees_a_wrong_answer_through_faults() {
     let seed = setting("CHRONOS_E2E_SEED").unwrap_or(now.as_nanos() as u64);
     let mutant = std::env::var("CHRONOS_E2E_MUTANT").ok();
     let cluster = Cluster::start(0, options(mutant));
-    let (report, events) = run(cluster, &FAULTS, length, seed);
+    let (report, events, mut cluster) = run(cluster, &FAULTS, length, seed);
     report.check().unwrap();
+    let again = run_again(&mut cluster, false);
+    assert_eq!(again.changed, None);
+    assert_eq!(again.wrong, []);
     for event in [
         "base_built",
         "base_installed",
@@ -232,14 +273,68 @@ fn a_planted_bug_in_the_nodes_is_noticed() {
     let kinds = [Fault::StallLeader, Fault::CutLeaderOff];
     let check = |number, mutant: Option<&str>| {
         let cluster = Cluster::start(number, options(mutant.map(str::to_owned)));
-        let (report, _) = run(cluster, &kinds, Duration::from_secs(10), 1);
-        report.check()
+        let (report, _, cluster) = run(cluster, &kinds, Duration::from_secs(10), 1);
+        (report.check(), cluster)
     };
-    check(1, None).unwrap();
-    println!(
-        "noticed: {}",
-        check(6, Some("get-from-memory")).unwrap_err()
-    );
+    check(1, None).0.unwrap();
+    let (report, mut cluster) = check(6, Some("get-from-memory"));
+    println!("noticed: {}", report.unwrap_err());
+
+    // The recording shows the same wrong answers, and none once the bug is gone.
+    let again = run_again(&mut cluster, false);
+    assert_eq!(again.changed, None);
+    assert!(!again.wrong.is_empty());
+    let fixed = run_again(&mut cluster, true);
+    let changed = fixed.changed.unwrap();
+    assert!(changed.got.starts_with("is asked for "), "{changed}");
+    assert_eq!(fixed.wrong, []);
+}
+
+/// Makes the recording that the page `web/rewind.html` opens with: a shop sells seats, and a leader
+/// that was cut off goes on telling how many are left. Needed again whenever the nodes act
+/// differently or the format changes:
+///
+/// ```text
+/// CHRONOS_E2E_KEEP=$PWD/web/demo.chronos cargo test --release -p chronos-node --features mutants \
+///     --test cluster -- --ignored record_the_demo
+/// ```
+#[cfg(feature = "mutants")]
+#[test]
+#[ignore = "makes a file, and is not a test"]
+fn record_the_demo() {
+    let mut cluster = Cluster::start(7, options(Some("get-from-memory".into())));
+    cluster.wait_until_whole();
+    let leader = cluster.wait_for_leader();
+    let (all, end) = (cluster.clients(), Instant::now() + Duration::from_secs(5));
+    let seller = all.clone();
+    let sell = thread::spawn(move || {
+        let mut client = Client::new(seller, Duration::from_secs(3));
+        for seats in (0..60).rev() {
+            if Instant::now() < end {
+                client.put(b"seats", seats.to_string().as_bytes()).unwrap();
+                thread::sleep(Duration::from_millis(60));
+            }
+        }
+    });
+    let ask = |nodes: Vec<_>| {
+        thread::spawn(move || {
+            let mut client = Client::new(nodes, Duration::from_millis(200));
+            while Instant::now() < end {
+                let _ = client.get(b"seats");
+                thread::sleep(Duration::from_millis(35));
+            }
+        })
+    };
+    let asking = [ask(all.clone()), ask(vec![all[leader]])];
+    thread::sleep(Duration::from_millis(1_500));
+    cluster.set_links_of(leader, CUT);
+    thread::sleep(Duration::from_millis(2_000));
+    cluster.set_links_of(leader, OPEN);
+    sell.join().unwrap();
+    asking.into_iter().for_each(|a| a.join().unwrap());
+    let again = run_again(&mut cluster, false);
+    assert_eq!(again.changed, None);
+    assert!(!again.wrong.is_empty());
 }
 
 /// What anybody who reaches the ports can do to a node: nothing.
@@ -327,6 +422,7 @@ fn strangers_garbage_and_a_second_process_change_nothing() {
 fn no_client_sees_a_wrong_answer_while_a_disk_fills_up() {
     let mut options = options(None);
     options.small_disk = Some((2, 2_000_000));
+    options.record = false;
     let mut cluster = Cluster::start(5, options);
     cluster.wait_until_whole();
     let workload = Workload::start(cluster.clients(), 1);
@@ -345,7 +441,13 @@ fn no_client_sees_a_wrong_answer_while_a_disk_fills_up() {
 }
 
 /// `clients` at once for `length`, each with one request at a time. Prints what they got done.
-fn measure(cluster: &Cluster, what: &str, clients: u64, length: Duration, writes_in_100: u64) {
+fn measure(
+    cluster: &Cluster,
+    what: &str,
+    clients: u64,
+    length: Duration,
+    writes_in_100: u64,
+) -> f64 {
     let syncs = |node: Option<usize>| {
         let stats = node.and_then(|node| cluster.stats(node));
         stats.map_or(0, |stats| number(&stats, "wal_syncs"))
@@ -386,9 +488,47 @@ fn measure(cluster: &Cluster, what: &str, clients: u64, length: Duration, writes
         at(0.99),
         at(1.0),
     );
+    per_second
 }
 
 const MEASURED_KEYS: u64 = 200_000;
+
+/// The same work with and without `--record`. A disk is not equally fast all the time, so both
+/// clusters are up at once and take turns, one short burst each. Not a test: run it alone, with
+/// `--ignored --nocapture measure_the_cost`.
+#[test]
+#[ignore = "a measurement, not a test"]
+fn measure_the_cost_of_recording() {
+    let clusters = [false, true].map(|record| {
+        let mut settings = options(None);
+        settings.build_bytes = 64 << 20;
+        settings.cache_bytes = 64 << 20;
+        settings.election_ms = 1_000;
+        settings.record = record;
+        let mut cluster = Cluster::start(u8::from(record), settings);
+        cluster.wait_until_whole();
+        cluster
+    });
+    for (what, writes, length) in [("writes", 100, 1_000), ("reads", 0, 300)] {
+        let mut ratios = Vec::new();
+        for turn in 0..20 {
+            let mut rates = [0.0; 2];
+            for which in [turn % 2, 1 - turn % 2] {
+                let what = format!("{} {what}", ["plain   ", "recorded"][which]);
+                let length = Duration::from_millis(length);
+                rates[which] = measure(&clusters[which], &what, 16, length, writes);
+            }
+            ratios.push(rates[1] / rates[0]);
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "{what}: recorded / plain is {:.3} (median of 20 pairs, half of them from {:.3} to {:.3})",
+            (ratios[9] + ratios[10]) / 2.0,
+            ratios[5],
+            ratios[14],
+        );
+    }
+}
 
 /// 200,000 keys of 1,000 bytes and the settings a node has by default. Not a test: run it alone,
 /// with `--ignored --nocapture measure_a_cluster`. `CHRONOS_MEASURE_SECS` is the length of the
@@ -408,6 +548,7 @@ fn measure_a_cluster_without_faults() {
                 election_ms: 1_000,
                 mutant: None,
                 small_disk: None,
+                record: false,
             },
         );
         cluster.wait_until_whole();

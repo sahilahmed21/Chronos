@@ -1,6 +1,6 @@
 //! ```text
 //! chronos-node serve --id N --data DIR [--listen ADDR] [--clients ADDR] [--peer ID=ADDR]...
-//!                    [--build-bytes N] [--cache-bytes N] [--election-ms N]
+//!                    [--build-bytes N] [--cache-bytes N] [--election-ms N] [--record DIR]
 //! chronos-node client ADDR[,ADDR]... get KEY | put KEY VALUE | stats
 //! chronos-node [WAL]      one node without a network, for a look at the effects
 //! ```
@@ -26,10 +26,11 @@ use chronos_protocol::{
 
 const USAGE: &str = "usage:
   chronos-node serve --id N --data DIR [--listen ADDR] [--clients ADDR] [--peer ID=ADDR]...
-                     [--build-bytes N] [--cache-bytes N] [--election-ms N]
+                     [--build-bytes N] [--cache-bytes N] [--election-ms N] [--record DIR]
   chronos-node client ADDR[,ADDR]... get KEY | put KEY VALUE | stats
   chronos-node [WAL]
-There is no authentication and no encryption: use a private network.";
+There is no authentication and no encryption: use a private network.
+A recording holds every key and value that clients send.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -65,6 +66,7 @@ fn parse_config(args: &[String]) -> io::Result<Config> {
     let mut cache_bytes = 64 << 20;
     let mut election_ms = 1000;
     let mut mutant = None;
+    let mut record = None;
     let (pairs, rest) = args.as_chunks();
     if let [flag] = rest {
         return Err(usage(&format!("{flag} needs a value")));
@@ -84,6 +86,7 @@ fn parse_config(args: &[String]) -> io::Result<Config> {
             "--build-bytes" => build_bytes = parse("number", value)?,
             "--cache-bytes" => cache_bytes = parse("number", value)?,
             "--election-ms" => election_ms = parse("number", value)?,
+            "--record" => record = Some(PathBuf::from(value)),
             "--mutant" if cfg!(feature = "mutants") => {
                 mutant = Some(Mutant::from_name(value).ok_or_else(|| usage("unknown mutant"))?);
             }
@@ -109,6 +112,7 @@ fn parse_config(args: &[String]) -> io::Result<Config> {
         cache_bytes,
         election: Duration::from_millis(election_ms),
         mutant,
+        record,
     })
 }
 

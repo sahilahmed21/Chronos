@@ -185,6 +185,15 @@ pub fn scan(bytes: &[u8]) -> Result<(Vec<WalRecord>, usize), CodecError> {
     }
 }
 
+/// The base that a WAL names. It is always the second record.
+pub fn named_base(wal: &[u8]) -> Option<BaseRef> {
+    let (_, meta_len) = decode_record(wal).ok()?;
+    match decode_record(&wal[meta_len..]).ok()?.0 {
+        WalRecord::BaseRef(base) => Some(base),
+        _ => None,
+    }
+}
+
 pub fn encode_log_entry(entry: &LogEntry, buf: &mut Vec<u8>) -> Option<()> {
     put_u64_le(buf, entry.term.0);
     match &entry.payload {

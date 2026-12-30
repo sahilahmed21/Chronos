@@ -1,5 +1,5 @@
-// The few system calls that chronos-sim makes. It gets arguments and prints text. There are no
-// files, no clock and no randomness here, so a run depends on its arguments alone.
+// The few system calls that chronos-sim makes. It gets arguments and input and prints text. There
+// are no files, no clock and no randomness here, so a run depends on those alone.
 
 const BAD_FILE = 8;
 const NOT_SUPPORTED = 52;
@@ -12,11 +12,12 @@ class Exit extends Error {
 }
 
 /** Runs the command once in a fresh instance. Throws if it crashes. */
-export function run(module, args) {
+export function run(module, args, input = new Uint8Array()) {
   const encoder = new TextEncoder();
   const argv = ["chronos-sim", ...args].map((arg) => encoder.encode(`${arg}\0`));
   const printed = { 1: [], 2: [] };
   let memory;
+  let taken = 0;
   // The memory moves when it grows, so take a new view for every call.
   const view = () => new DataView(memory.buffer);
   const text = (fd) => new TextDecoder().decode(join(printed[fd]));
@@ -52,6 +53,19 @@ export function run(module, args) {
         total += length;
       }
       view().setUint32(written, total, true);
+      return 0;
+    },
+    fd_read(fd, parts, count, read) {
+      if (fd !== 0) return BAD_FILE;
+      let total = 0;
+      for (let i = 0; i < count; i++) {
+        const start = view().getUint32(parts + 8 * i, true);
+        const piece = input.subarray(taken, taken + view().getUint32(parts + 8 * i + 4, true));
+        new Uint8Array(memory.buffer).set(piece, start);
+        taken += piece.length;
+        total += piece.length;
+      }
+      view().setUint32(read, total, true);
       return 0;
     },
     // Ends the list of directories that the program may open: there are none.

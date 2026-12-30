@@ -69,9 +69,40 @@ pub fn read_bytes<'a>(data: &'a [u8], pos: &mut usize, n: usize) -> Option<&'a [
     Some(slice)
 }
 
+/// Seven bits at a time, lowest first. Small numbers take one byte.
+pub fn put_var(buf: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        buf.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    buf.push(v as u8);
+}
+
+pub fn read_var(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut v = 0;
+    for shift in (0..64).step_by(7) {
+        let byte = read_u8(data, pos)?;
+        v |= u64::from(byte & 0x7F) << shift;
+        if byte < 0x80 {
+            return Some(v);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::crc32;
+    use super::{crc32, put_var, read_var};
+
+    #[test]
+    fn numbers_of_any_size_survive() {
+        for v in [0, 1, 127, 128, 300, u64::from(u32::MAX), u64::MAX] {
+            let mut buf = Vec::new();
+            put_var(&mut buf, v);
+            assert_eq!(read_var(&buf, &mut 0), Some(v));
+            assert_eq!(read_var(&buf[..buf.len() - 1], &mut 0), None);
+        }
+    }
 
     #[test]
     fn crc32_empty_matches_zlib() {

@@ -7,9 +7,10 @@
 
 use std::collections::VecDeque;
 
+use chronos_protocol::wal::record::named_base;
 use chronos_protocol::{
-    decode_record, scan, BaseFiles, BaseOp, BaseRef, BlockSource, Effect, Event, IoError, IoId,
-    IoOp, LogEntry, NodeId, Term, WalRecord,
+    scan, BaseFiles, BaseOp, BaseRef, BlockSource, Effect, Event, IoError, IoId, IoOp, LogEntry,
+    NodeId, Term, WalRecord,
 };
 
 use crate::bases::SimBases;
@@ -114,14 +115,9 @@ impl SimDisk {
         view
     }
 
-    /// The base that the durable WAL names. It is always the second record.
+    /// The base that the durable WAL names.
     pub fn named_base(&self) -> Option<BaseRef> {
-        let wal = self.durable_prefix();
-        let (_, meta_len) = decode_record(wal).ok()?;
-        match decode_record(&wal[meta_len..]).ok()?.0 {
-            WalRecord::BaseRef(base) => Some(base),
-            _ => None,
-        }
+        named_base(self.durable_prefix())
     }
 
     /// Honest crash with no lucky tail: drop in-flight I/O, keep durable prefix.

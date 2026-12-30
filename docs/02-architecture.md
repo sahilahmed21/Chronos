@@ -129,7 +129,7 @@ chronos-protocol  ←── chronos-sim
        ↑
        └────────── chronos-node
 
-sim and node NEVER depend on each other
+sim and node never depend on each other outside tests
 ```
 
 | Crate | May depend on | Must NOT import |
@@ -635,9 +635,11 @@ Each node opens one connection to every other node and only sends on it. It ping
 
 The file `owner` in the data directory names the node and all members of its cluster. A node that is started with another `--id` or other `--peer`s refuses to use the directory, because the votes and entries in it are promises of one node to those others.
 
+With `--record <dir>` the node also writes what it is given at each step, before the effects of that step leave the process. `chronos-sim --rewind` runs the recordings of a cluster again as one timeline ([ADR-0007](adr/0007-record-and-rewind.md)).
+
 There is no authentication and no encryption, and the default addresses are loopback. Anybody who reaches the ports can read, write and vote: use a private network.
 
-The end-to-end test (`crates/chronos-node/tests/cluster.rs`) runs three processes behind proxies. It needs its own linearizability checker, because this crate must not depend on `chronos-sim` and the checker there stops at 64 operations. `chronos-sim/tests/register_checker.rs` compares the two.
+The end-to-end test (`crates/chronos-node/tests/cluster.rs`) runs three processes behind proxies. It needs its own linearizability checker, because the checker in `chronos-sim` stops at 64 operations and shares the model with the simulator. The tests use `chronos-sim` only to run recordings again. `chronos-sim/tests/register_checker.rs` compares the two.
 
 ---
 
