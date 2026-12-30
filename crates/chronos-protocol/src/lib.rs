@@ -9,6 +9,7 @@ pub mod effect;
 pub mod event;
 pub mod kv;
 pub mod raft;
+pub mod recording;
 pub mod sha256;
 pub mod types;
 pub mod wal;

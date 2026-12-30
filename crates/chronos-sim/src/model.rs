@@ -42,8 +42,8 @@ impl Model {
         Self::new(self.max_sessions)
     }
 
-    /// Applies the next entry.
-    pub fn apply(&mut self, entry: &LogEntry) {
+    /// Applies the next entry. True if it was a write that took effect.
+    pub fn apply(&mut self, entry: &LogEntry) -> bool {
         self.index += 1;
         match &entry.payload {
             LogPayload::NoOp => {}
@@ -66,16 +66,18 @@ impl Model {
                 value,
             } => {
                 let Some(session) = self.sessions.get_mut(&session.0) else {
-                    return;
+                    return false;
                 };
                 session.last_used = self.index;
                 let oldest = session.oldest_allowed();
                 if request.0 >= oldest && session.ran.insert(request.0) {
                     self.rows.insert(key.clone(), value.clone());
                     session.ran = session.ran.split_off(&session.oldest_allowed());
+                    return true;
                 }
             }
         }
+        false
     }
 
     pub fn sessions(&self) -> Vec<SessionRow> {

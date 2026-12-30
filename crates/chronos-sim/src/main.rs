@@ -13,6 +13,7 @@ use std::process::ExitCode;
 
 use chronos_protocol::Mutant;
 
+use chronos_sim::rewind::{bundle, rewind, unbundle, Options, Recording};
 use chronos_sim::{
     aggregate_coverage, digest_hex, fail_file_header, format_coverage_table, format_fail_file,
     format_min_schedule, format_planned_schedule, format_replay_line, minify, run_seed,
@@ -22,7 +23,19 @@ use chronos_sim::{
 
 /// Main entrypoint for the `chronos-sim` CLI harness.
 fn main() -> ExitCode {
-    match parse_args(env::args().skip(1)) {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let live = match args.first().map(String::as_str) {
+        Some("--rewind") => Some(rewind_cmd(&args[1..])),
+        Some("--pack") => Some(pack_cmd(&args[1..])),
+        _ => None,
+    };
+    if let Some(result) = live {
+        return result.unwrap_or_else(|e| {
+            let _ = writeln!(io::stderr(), "{e}");
+            ExitCode::from(2)
+        });
+    }
+    match parse_args(args) {
         Ok(cmd) => run_cmd(cmd),
         Err(msg) => {
             let _ = writeln!(io::stderr(), "{msg}");
@@ -32,11 +45,127 @@ fn main() -> ExitCode {
     }
 }
 
+/// The recordings in `dir`, one for each process. A process may have written several files.
+fn read_recordings(dir: &Path) -> io::Result<Vec<Vec<u8>>> {
+    let mut paths = fs::read_dir(dir)?
+        .map(|file| Ok(file?.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    // Not the file that `--pack` made, if it was put here.
+    paths.retain(|path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        name.is_some_and(|name| name.starts_with("node"))
+    });
+    paths.sort();
+    let mut processes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    for path in paths {
+        let bytes = fs::read(&path)?;
+        let process = path.with_extension("");
+        match processes.last_mut().filter(|(name, _)| *name == process) {
+            Some((_, all)) => all.extend(bytes),
+            None => processes.push((process, bytes)),
+        }
+    }
+    Ok(processes.into_iter().map(|(_, bytes)| bytes).collect())
+}
+
+fn pack_cmd(args: &[String]) -> Result<ExitCode, String> {
+    let [dir, file] = args else {
+        return Err(USAGE.into());
+    };
+    let processes = read_recordings(Path::new(dir)).map_err(|e| format!("{dir}: {e}"))?;
+    fs::write(file, bundle(&processes)).map_err(|e| format!("{file}: {e}"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Exit code 0: the code does what it did then. 1: it does something else, or an answer was wrong.
+fn rewind_cmd(args: &[String]) -> Result<ExitCode, String> {
+    let (path, args) = args.split_first().ok_or(USAGE)?;
+    let mut options = Options::default();
+    let (mut late, mut by, mut from, mut to, mut json) = (None, None, None, None, false);
+    let mut args = args.iter().cloned();
+    while let Some(arg) = args.next() {
+        let slot = match arg.as_str() {
+            "--fix" => {
+                options.fix = true;
+                continue;
+            }
+            "--json" => {
+                json = true;
+                continue;
+            }
+            "--late" => &mut late,
+            "--by" => &mut by,
+            "--from" => &mut from,
+            "--to" => &mut to,
+            _ => return Err(format!("unknown argument: {arg}\n{USAGE}")),
+        };
+        *slot = Some(parse_u64(&next(&mut args, &arg)?, &arg)?);
+    }
+    options.late = match (late, by) {
+        (Some(step), Some(ms)) => Some((step as usize, ms.saturating_mul(1000))),
+        (None, None) => None,
+        _ => return Err("--late and --by belong together".into()),
+    };
+    if from.is_some() || to.is_some() {
+        let us = |ms: Option<u64>, or: u64| ms.map_or(or, |ms| ms.saturating_mul(1000));
+        options.window = Some((us(from, 0), us(to, u64::MAX)));
+    }
+
+    let failed = |e: io::Error| format!("{path}: {e}");
+    let is_dir = Path::new(path).is_dir();
+    let file = if path == "-" {
+        let mut bytes = Vec::new();
+        io::Read::read_to_end(&mut io::stdin(), &mut bytes).map_err(failed)?;
+        bytes
+    } else if is_dir {
+        bundle(&read_recordings(Path::new(path)).map_err(failed)?)
+    } else {
+        fs::read(path).map_err(failed)?
+    };
+    let processes = unbundle(&file).ok_or("this is not a file made by --pack")?;
+    let recording = Recording::read(&processes)?;
+    if recording.bug().is_some() && !options.fix && !cfg!(feature = "mutants") {
+        return Err("a bug was planted in this cluster: build with --features mutants".into());
+    }
+    let outcome = rewind(&recording, &options)?;
+    if json {
+        println!("{}", outcome.json(&recording, &options));
+    } else {
+        println!(
+            "{} processes, {} steps, {:.1} s, {:.2} MB, bug: {}",
+            recording.processes(),
+            recording.len(),
+            recording.end() as f64 / 1e6,
+            file.len() as f64 / 1e6,
+            recording.bug().unwrap_or("none"),
+        );
+        if let Some(gap) = &recording.gap {
+            println!("cut short: {gap}");
+        }
+        outcome.told.iter().for_each(|told| println!("{told}"));
+        println!("{} steps are the same as they were", outcome.same);
+        if let Some(told) = &outcome.changed {
+            println!("the first that differs:\n{told}");
+        }
+        if outcome.unjudged {
+            println!("answers were not judged: the data is older than the recording");
+        }
+        println!("{} wrong answers", outcome.wrong.len());
+        for (at, what) in outcome.wrong.iter().take(5) {
+            println!("  at {:.3} ms: {what}", *at as f64 / 1e3);
+        }
+    }
+    let as_it_was = outcome.changed.is_none() && outcome.wrong.is_empty();
+    Ok(ExitCode::from(u8::from(!as_it_was)))
+}
+
 const USAGE: &str = "\
 chronos-sim --seed <u64> [--out <dir>]
 chronos-sim --seeds <n> [--start <u64>] [--out <dir>] [--coverage]
 chronos-sim --mutant <name> --seeds <n> [--start <u64>] [--ops <n<=40>] [--keys <1..=8>] [--horizon-ms <n>]   (needs --features mutants)
 chronos-sim --timeline --seed <u64> [--mutant <name>]   (JSON of one run, for the page in web/)
+chronos-sim --rewind <dir|file|-> [--fix] [--late <step> --by <ms>] [--from <ms> --to <ms>] [--json]   (a recording of a live cluster)
+chronos-sim --pack <dir> <file>   (one file of a directory of recordings, for the page in web/)
 chronos-sim --replay <file>
 chronos-sim --minify --seed <u64> [--out <dir>]
 

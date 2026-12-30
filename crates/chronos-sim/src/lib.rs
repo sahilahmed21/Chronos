@@ -12,6 +12,7 @@ pub mod history;
 pub mod minify;
 pub mod model;
 pub mod net;
+pub mod rewind;
 pub mod rng;
 pub mod scheduler;
 pub mod timeline;

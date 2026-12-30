@@ -8,3 +8,4 @@
 | [0004](0004-disk-truth-oracle.md) | Durability checks read the disk, not the node | accepted | 2026-12-22 |
 | [0005](0005-truth-check-hint.md) | Bounded state, checked reads | accepted | 2026-12-23 |
 | [0006](0006-simulator-in-the-browser.md) | The simulator runs in a browser | accepted | 2026-12-30 |
+| [0007](0007-record-and-rewind.md) | A live cluster can be recorded and run again | accepted | 2026-12-31 |

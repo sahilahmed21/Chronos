@@ -10,9 +10,9 @@ const [native, wasm] = process.argv.slice(2);
 const module = new WebAssembly.Module(readFileSync(wasm));
 const bugs = BUGS.flatMap((group) => group.bugs);
 
-function both(args) {
-  const here = run(module, args);
-  const there = spawnSync(native, args, { encoding: "utf8", maxBuffer: 1 << 28 });
+function both(args, input) {
+  const here = run(module, args, input);
+  const there = spawnSync(native, args, { encoding: "utf8", maxBuffer: 1 << 28, input });
   assert.ifError(there.error);
   const name = args.join(" ");
   assert.equal(here.code, there.status, name);
@@ -40,4 +40,19 @@ for (const [bug, seed] of bugs) {
 }
 for (let seed = 0; seed < 100; seed++) assert.equal(show(seed).fail, null);
 assert.equal(show("18446744073709551615").seed, "18446744073709551615");
+// The recording that rewind.html opens, run again as the page runs it.
+const demo = readFileSync(new URL("demo.chronos", import.meta.url));
+const rewind = (...more) => {
+  runs += 1;
+  const out = both(["--rewind", "-", "--json", "--from", "0", "--to", "9000", ...more], demo).out;
+  return JSON.parse(out);
+};
+const then = rewind();
+assert.equal(then.same, then.steps);
+assert.ok(then.wrongs > 0);
+const fixed = rewind("--fix");
+assert.ok(fixed.changed);
+assert.equal(fixed.wrongs, 0);
+const heartbeat = then.told.find((t) => t.message && t.at > 1e9 && t.got.includes("heartbeat"));
+assert.equal(rewind("--late", String(heartbeat.step), "--by", "1500").same, heartbeat.step);
 console.log(`${runs} runs are the same in WebAssembly and native`);
